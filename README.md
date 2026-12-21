@@ -6,7 +6,7 @@ A LINQ-inspired streaming query engine for JSON and other structured data, writt
 
 `clinq` aims to make data transformations easy to read from left to right. Each stage in a query takes the previous stage’s output and passes its results to the next.
 
-> **Early development.** The lexer and expression parser are complete. You can [run the parser tests](#development) today. Expression evaluation, full pipelines, the public Go API and the CLI are still in development.
+> **Current status.** The engine can parse, compile and evaluate individual expressions against in-memory records. [Run the example tests](#development) to try it. Pipeline parsing and plan compilation are next. The CLI and public Go API are still planned.
 
 ## Preview
 
@@ -57,9 +57,9 @@ Count records whose nested address lists London as the city.
 where(address.city == "London").count()
 ```
 
-### Expression syntax available today
+### Expressions available today
 
-The parser builds an abstract syntax tree (AST) and preserves source locations for diagnostics. It recognizes function calls and field paths without reading records or resolving names.
+The parser builds an abstract syntax tree (AST). The compiler turns that tree into a reusable Go function without reading any records. It checks literal ranges, function names and argument counts up front. Field lookups and operand type checks happen when the function runs. Errors in either phase point back to the original expression.
 
 | Feature                 | Example                        |
 | ----------------------- | ------------------------------ |
@@ -86,9 +86,29 @@ For example, the parser groups `age + 5 > 30 && active` according to operator pr
 └── active
 ```
 
+### Evaluating an expression
+
+The [compiler test](internal/compiler/expression_test.go) compiles `age + 5 > 30 && active` once and runs it against several records. The records below use JSON notation for readability.
+
+| Record | Result | Why |
+| --- | --- | --- |
+| `{"age": 26, "active": true}` | `true` | Both conditions pass. |
+| `{"age": 25}` | `false` | The first condition is false, so `&&` skips the lookup of `active`. |
+| `{"age": 26}` | Missing field error | The first condition is true, so the evaluator needs `active`. |
+
+Field names are case-sensitive. A field containing `null` is distinct from a missing field. For example, `name == null` returns `true` when `name` is explicitly null and raises an error when the key is absent.
+
+| Built-in | Example | Result |
+| --- | --- | --- |
+| `len` counts Unicode code points | `len("café")` | `4` |
+| `contains` checks for a case-sensitive substring | `contains("Alice", "ali")` | `false` |
+| `lower` converts text to lowercase | `lower("ÉCOLE")` | `"école"` |
+
+**Numeric precision.** Integer arithmetic checks for `int64` overflow. Decimal and exponent literals use `float64`, so decimal calculations can round. Division always returns a float. Arithmetic that requires converting an integer to a float fails if the conversion would lose precision. Comparisons preserve the integer's exact value.
+
 ## Architecture
 
-The goal is a reusable Go library and a thin CLI. A query will compile once into a plan that can run against multiple input streams.
+Today, a compiled expression can run concurrently against read-only records. The planned pipeline engine will combine these functions into a reusable query plan shared by the Go library and CLI.
 
 ```text
 Query → Lexer → Parser → AST → Compiler → Compiled plan
@@ -101,14 +121,14 @@ Adapters will handle format-specific details, starting with JSON arrays and JSON
 
 ## Roadmap
 
-- [x] **M1** — Tokenization and source tracking
-- [x] **M2** — Expression AST and Pratt parser
-- [ ] **M3** — Values and expression compilation
-- [ ] **M4** — Pipeline parsing and plan compilation
-- [ ] **M5** — In-memory execution and stream lifecycle
-- [ ] **M6** — JSON and JSONL adapters, CLI and first end-to-end queries
-- [ ] **M7** — Remaining operators and aggregates
-- [ ] **M8** — Public Go API and release preparation
+- [x] Tokenization and source tracking
+- [x] Expression AST and Pratt parser
+- [x] Values and expression compilation
+- [ ] Pipeline parsing and plan compilation
+- [ ] In-memory execution and stream lifecycle
+- [ ] JSON and JSONL adapters, CLI and first end-to-end queries
+- [ ] Remaining operators and aggregates
+- [ ] Public Go API and release preparation
 
 ## Development
 
@@ -119,10 +139,11 @@ git clone https://github.com/ashscodes/clinq.git
 cd clinq
 ```
 
-Run the [precedence test](internal/parser/expression/expression_test.go) to check the tree shown above.
+Run the [precedence test](internal/parser/expression/expression_test.go) to check the tree shown above, then the [compiler test](internal/compiler/expression_test.go) to see how the same expression behaves across records.
 
 ```sh
 go test ./internal/parser/expression -run '^TestParsePrecedence$' -v
+go test ./internal/compiler -run '^TestCompileExpressionAcrossRecords$' -v
 ```
 
 ### Build and test
@@ -154,6 +175,7 @@ Regular tests run the seed cases. To explore additional inputs, run each fuzz ta
 ```sh
 go test ./internal/lexer -run='^$' -fuzz='^FuzzLexer$' -fuzztime=30s
 go test ./internal/parser/expression -run='^$' -fuzz='^FuzzExpression$' -fuzztime=30s
+go test ./internal/compiler -run='^$' -fuzz='^FuzzCompile$' -fuzztime=30s
 ```
 
 ## Project structure
@@ -163,6 +185,9 @@ All implementation packages are private to the module while the public API takes
 | Package | Responsibility |
 | --- | --- |
 | [internal/ast](internal/ast) | Expression tree nodes |
+| [internal/compiler](internal/compiler) | Expression compilation and literal decoding |
+| [internal/core](internal/core) | Record and evaluator types |
+| [internal/eval](internal/eval) | Field lookup, operators and built-in functions |
 | [internal/lexer](internal/lexer) | Tokenization and lexical diagnostics |
 | [internal/parser](internal/parser) | Shared token cursor and syntax errors |
 | [internal/parser/expression](internal/parser/expression) | Pratt parsing and expression depth checks |
