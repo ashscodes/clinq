@@ -88,7 +88,7 @@ For example, the parser groups `age + 5 > 30 && active` according to operator pr
 
 ### Evaluating an expression
 
-The [compiler test](internal/compiler/expression_test.go) compiles `age + 5 > 30 && active` once and runs it against several records. The records below use JSON notation for readability.
+The [compiler test](internal/compiler/compiler_test.go) compiles `age + 5 > 30 && active` once and runs it against several records. The records below use JSON notation for readability.
 
 | Record | Result | Why |
 | --- | --- | --- |
@@ -105,6 +105,20 @@ Field names are case-sensitive. A field containing `null` is distinct from a mis
 | `lower` converts text to lowercase | `lower("ÉCOLE")` | `"école"` |
 
 **Numeric precision.** Integer arithmetic checks for `int64` overflow. Decimal and exponent literals use `float64`, so decimal calculations can round. Division always returns a float. Arithmetic that requires converting an integer to a float fails if the conversion would lose precision. Comparisons preserve the integer's exact value.
+
+## Performance
+
+Each measurement covers one evaluation of a precompiled expression against an in-memory record. The [expression benchmarks](internal/compiler/compiler_test.go) use `age = 26` or `name = "BLUEBIRD"`. Allocation profiling helped identify and remove a temporary argument slice from each built-in call.
+
+| Expression | ns/op | B/op | allocs/op |
+| --- | ---: | ---: | ---: |
+| `name` | 17.53 | 0 | 0 |
+| `age >= 18` | 20.69 | 0 | 0 |
+| `len(name)` | 32.12 | 0 | 0 |
+| `contains(name, "BLUE")` | 37.01 | 0 | 0 |
+| `contains(lower(name), "blue")` | 90.08 | 24 | 2 |
+
+Results are medians of ten runs on an Apple M1 Pro (darwin/arm64). They exclude compilation and I/O. Timings and allocations can vary with hardware, Go version and input data. [Run the benchmarks](#benchmarks) to compare results on your machine.
 
 ## Architecture
 
@@ -139,7 +153,7 @@ git clone https://github.com/ashscodes/clinq.git
 cd clinq
 ```
 
-Run the [precedence test](internal/parser/expression/expression_test.go) to check the tree shown above, then the [compiler test](internal/compiler/expression_test.go) to see how the same expression behaves across records.
+Run the [precedence test](internal/parser/expression/expression_test.go) to check the tree shown above, then the [compiler test](internal/compiler/compiler_test.go) to see how the same expression behaves across records.
 
 ```sh
 go test ./internal/parser/expression -run '^TestParsePrecedence$' -v
@@ -176,6 +190,21 @@ Regular tests run the seed cases. To explore additional inputs, run each fuzz ta
 go test ./internal/lexer -run='^$' -fuzz='^FuzzLexer$' -fuzztime=30s
 go test ./internal/parser/expression -run='^$' -fuzz='^FuzzExpression$' -fuzztime=30s
 go test ./internal/compiler -run='^$' -fuzz='^FuzzCompile$' -fuzztime=30s
+go test ./internal/eval -run='^$' -fuzz='^FuzzCheckedArithmetic$' -fuzztime=30s
+```
+
+### Benchmarks
+
+The benchmarks measure compilation separately from per-record evaluation. They also cover numeric comparisons, integer promotion, built-in functions and short-circuit evaluation.
+
+```sh
+go test ./internal/eval ./internal/compiler -run='^$' -bench=. -benchmem
+```
+
+Use `-count=10` to collect ten samples per benchmark for a before-and-after comparison.
+
+```sh
+go test ./internal/eval ./internal/compiler -run='^$' -bench=. -benchmem -count=10
 ```
 
 ## Project structure
