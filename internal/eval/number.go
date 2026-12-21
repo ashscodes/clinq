@@ -39,7 +39,8 @@ func Add(left, right any) (any, error) {
 	return result, nil
 }
 
-// CompareNumbers compares int64 and float64 values without losing precision.
+// CompareNumbers compares int64 and finite float64 values without losing
+// precision. It returns -1, 0, or 1 according to their ordering.
 func CompareNumbers(left, right any) (int, error) {
 	switch a := left.(type) {
 	case int64:

@@ -9,6 +9,7 @@ import (
 )
 
 // Builtin holds a function with one or two arguments.
+// Exactly one of Unary or Binary must be set.
 type Builtin struct {
 	Binary func(any, any) (any, error)
 	Unary  func(any) (any, error)
