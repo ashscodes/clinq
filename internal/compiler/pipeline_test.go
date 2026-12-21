@@ -1,0 +1,1139 @@
+package compiler
+
+import (
+	"errors"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/ashscodes/clinq/internal/ast"
+	"github.com/ashscodes/clinq/internal/core"
+	"github.com/ashscodes/clinq/internal/lexer"
+	"github.com/ashscodes/clinq/internal/parser/pipeline"
+	"github.com/ashscodes/clinq/internal/token"
+)
+
+func FuzzCompilePipeline(f *testing.F) {
+	seeds := []string{
+		"where(age >= 18).select(name).take(2)",
+		"select((address.city))",
+		"take(0).where(unknown())",
+		"select(home.city, work.city)",
+		"take(9223372036854775808)",
+		"count()",
+		"where(",
+	}
+
+	for _, seed := range seeds {
+		f.Add(seed)
+	}
+
+	f.Fuzz(func(t *testing.T, source string) {
+		tokens, err := lexer.Lex(source)
+		if err != nil {
+			return
+		}
+
+		tree, err := pipeline.Parse(tokens)
+		if err != nil {
+			return
+		}
+
+		first, firstErr := CompilePipeline(tree)
+		second, secondErr := CompilePipeline(tree)
+
+		if (firstErr == nil) != (secondErr == nil) {
+			t.Fatalf("inconsistent errors: %v and %v", firstErr, secondErr)
+		}
+
+		if firstErr != nil {
+			if first != nil || second != nil {
+				t.Fatal("compilation returned a partial plan")
+			}
+
+			var firstCompileErr, secondCompileErr *Error
+			if !errors.As(firstErr, &firstCompileErr) ||
+				!errors.As(secondErr, &secondCompileErr) {
+				t.Fatalf("expected compiler errors: %v and %v", firstErr, secondErr)
+			}
+
+			if firstErr.Error() != secondErr.Error() ||
+				firstCompileErr.Stage != secondCompileErr.Stage ||
+				firstCompileErr.StageIndex != secondCompileErr.StageIndex ||
+				firstCompileErr.Span != secondCompileErr.Span {
+				t.Fatalf("inconsistent errors: %v and %v", firstErr, secondErr)
+			}
+
+			index := firstCompileErr.StageIndex - 1
+			if index < 0 || index >= len(tree.Stages) {
+				t.Fatalf("invalid stage index: %d", firstCompileErr.StageIndex)
+			}
+
+			stage := tree.Stages[index]
+			span := firstCompileErr.Span
+			if firstCompileErr.Stage != stage.Name.Lexeme ||
+				span.Start.Offset < stage.Range.Start.Offset ||
+				span.End.Offset > stage.Range.End.Offset ||
+				span.End.Offset <= span.Start.Offset {
+				t.Fatalf("invalid error context: %+v", firstCompileErr)
+			}
+			return
+		}
+
+		if first == nil || second == nil {
+			t.Fatal("successful compilation returned a nil plan")
+		}
+
+		if first.ResultKind() != core.Records || second.ResultKind() != core.Records {
+			t.Fatal("expected record plans")
+		}
+
+		firstSteps := first.Steps()
+		secondSteps := second.Steps()
+		if len(firstSteps) != len(tree.Stages) || len(secondSteps) != len(tree.Stages) {
+			t.Fatal("step count does not match stage count")
+		}
+
+		ungroup := func(expr ast.Expr) ast.Expr {
+			for {
+				group, ok := expr.(*ast.Group)
+				if !ok {
+					return expr
+				}
+				expr = group.Inner
+			}
+		}
+
+		for i, stage := range tree.Stages {
+			for _, step := range []core.Step{firstSteps[i], secondSteps[i]} {
+				if step.Span != stage.Range {
+					t.Fatalf("unexpected span for step %d", i+1)
+				}
+
+				switch stage.Name.Lexeme {
+				case "where":
+					if len(stage.Args) != 1 || step.Kind != core.Filter ||
+						step.Predicate == nil {
+						t.Fatalf("invalid filter step: %+v", step)
+					}
+
+				case "select":
+					if len(stage.Args) == 0 || step.Kind != core.Project ||
+						len(step.Projection) != len(stage.Args) {
+						t.Fatalf("invalid projection step: %+v", step)
+					}
+
+					names := make(map[string]bool)
+					for j, arg := range stage.Args {
+						field, ok := ungroup(arg).(*ast.Field)
+						if !ok || len(field.Parts) == 0 {
+							t.Fatalf("invalid projection argument: %#v", arg)
+						}
+
+						name := field.Parts[len(field.Parts)-1]
+						if names[name] {
+							t.Fatalf("duplicate projection name %q", name)
+						}
+						names[name] = true
+
+						if step.Projection[j].Name != name || step.Projection[j].Eval == nil {
+							t.Fatalf("invalid projection: %+v", step.Projection[j])
+						}
+					}
+
+				case "take":
+					if len(stage.Args) != 1 || step.Kind != core.Limit {
+						t.Fatalf("invalid limit step: %+v", step)
+					}
+
+					literal, ok := ungroup(stage.Args[0]).(*ast.Literal)
+					if !ok || literal.Kind != token.Number ||
+						literal.Raw == "" || strings.Trim(literal.Raw, "0123456789") != "" {
+						t.Fatalf("invalid limit argument: %#v", stage.Args[0])
+					}
+
+					count, err := strconv.ParseInt(literal.Raw, 10, 64)
+					if err != nil || step.Limit != count {
+						t.Fatalf("invalid limit: got %d, parsed %d, error %v",
+							step.Limit, count, err)
+					}
+
+				default:
+					t.Fatalf("unsupported stage compiled: %q", stage.Name.Lexeme)
+				}
+			}
+		}
+	})
+}
+
+func TestCompilePipelineComplete(t *testing.T) {
+	tree := parsePipeline(t, "where(age >= 18).select(name).take(2)")
+	plan, err := CompilePipeline(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if plan == nil || plan.ResultKind() != core.Records {
+		t.Fatal("expected a record plan")
+	}
+
+	steps := plan.Steps()
+	if len(steps) != 3 {
+		t.Fatalf("got %d steps, want 3", len(steps))
+	}
+
+	for i, kind := range []core.StepKind{core.Filter, core.Project, core.Limit} {
+		if steps[i].Kind != kind || steps[i].Span != tree.Stages[i].Range {
+			t.Fatalf("unexpected step %d: %+v", i+1, steps[i])
+		}
+	}
+
+	fields := steps[1].Projection
+	if steps[0].Predicate == nil ||
+		len(fields) != 1 ||
+		fields[0].Name != "name" ||
+		fields[0].Eval == nil ||
+		steps[2].Limit != 2 {
+		t.Fatalf("unexpected step configuration: %+v", steps)
+	}
+
+	for _, tt := range []struct {
+		age  int64
+		want bool
+	}{
+		{
+			age:  18,
+			want: true,
+		},
+		{
+			age:  17,
+			want: false,
+		},
+	} {
+		item := core.Item{"age": tt.age, "name": "Sam"}
+		got, err := steps[0].Predicate(item)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != tt.want {
+			t.Fatalf("age %d: got %v, want %v", tt.age, got, tt.want)
+		}
+
+		name, err := fields[0].Eval(item)
+		if err != nil || name != "Sam" {
+			t.Fatalf("projection returned %v, %v", name, err)
+		}
+	}
+}
+
+func TestCompilePipelineConcurrentReuse(t *testing.T) {
+	tree := parsePipeline(t, "where(active).select((address.city)).take(2)")
+	plan, err := CompilePipeline(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name   string
+		active bool
+		city   string
+	}{
+		{
+			name:   "first",
+			active: true,
+			city:   "York",
+		},
+		{
+			name:   "second",
+			active: false,
+			city:   "Bath",
+		},
+		{
+			name:   "third",
+			active: true,
+			city:   "Leeds",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			item := core.Item{
+				"active":  tt.active,
+				"address": map[string]any{"city": tt.city},
+			}
+
+			for range 100 {
+				steps := plan.Steps()
+				if len(steps) != 3 || len(steps[1].Projection) != 1 {
+					t.Fatalf("unexpected steps: %+v", steps)
+				}
+
+				if steps[1].Projection[0].Name != "city" || steps[2].Limit != 2 {
+					t.Fatalf("snapshot was changed: %+v", steps)
+				}
+
+				keep, err := steps[0].Predicate(item)
+				if err != nil || keep != tt.active {
+					t.Fatalf("predicate returned %v, %v", keep, err)
+				}
+
+				city, err := steps[1].Projection[0].Eval(item)
+				if err != nil || city != tt.city {
+					t.Fatalf("projection returned %v, %v", city, err)
+				}
+
+				steps[1].Projection[0].Name = "changed"
+				steps[2].Limit = 99
+			}
+		})
+	}
+}
+
+func TestCompilePipelineConsecutiveLimits(t *testing.T) {
+	tree := parsePipeline(t, "take(0).take(2)")
+	plan, err := CompilePipeline(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	steps := plan.Steps()
+	if len(steps) != 2 {
+		t.Fatalf("got %d steps, want 2", len(steps))
+	}
+
+	for i, want := range []int64{0, 2} {
+		if steps[i].Kind != core.Limit || steps[i].Limit != want {
+			t.Fatalf("unexpected step %d: %+v", i+1, steps[i])
+		}
+	}
+}
+
+func TestCompilePipelineDefersRecordChecks(t *testing.T) {
+	tests := []struct {
+		source  string
+		want    any
+		wantErr bool
+	}{
+		{
+			source:  "where(missing)",
+			wantErr: true,
+		},
+		{
+			source: "where(1)",
+			want:   int64(1),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.source, func(t *testing.T) {
+			tree := parsePipeline(t, tt.source)
+			plan, err := CompilePipeline(tree)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := plan.Steps()[0].Predicate(core.Item{})
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected an evaluation error")
+				}
+				return
+			}
+			if err != nil || got != tt.want {
+				t.Fatalf("got %v, %v; want %v, nil", got, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestCompilePipelineErrorContext(t *testing.T) {
+	_, err := compileSource("unknown()")
+	var standalone *Error
+	if !errors.As(err, &standalone) {
+		t.Fatalf("got error %v, want *Error", err)
+	}
+
+	if standalone.Stage != "" || standalone.StageIndex != 0 {
+		t.Fatalf("unexpected standalone context: %+v", standalone)
+	}
+
+	if err.Error() != `unknown function "unknown" at line 1, column 1` {
+		t.Fatalf("unexpected standalone error: %v", err)
+	}
+
+	tree := parsePipeline(t, "take(0).where(unknown())")
+	plan, err := CompilePipeline(tree)
+	if plan != nil {
+		t.Fatal("expected no plan on error")
+	}
+
+	var compileErr *Error
+	if !errors.As(err, &compileErr) {
+		t.Fatalf("got error %v, want *Error", err)
+	}
+
+	if compileErr.Stage != "where" || compileErr.StageIndex != 2 {
+		t.Fatalf("unexpected stage context: %+v", compileErr)
+	}
+
+	if compileErr.Span.Start.Offset != 14 || compileErr.Span.End.Offset != 21 {
+		t.Fatalf("unexpected error span: %+v", compileErr.Span)
+	}
+
+	if err.Error() != `stage 2 (where): unknown function "unknown" at line 1, column 15` {
+		t.Fatalf("unexpected pipeline error: %v", err)
+	}
+
+	if errors.Unwrap(err) == nil {
+		t.Fatal("expected an underlying cause")
+	}
+}
+
+func TestCompilePipelineGroupedErrorSpans(t *testing.T) {
+	tests := []struct {
+		source    string
+		highlight string
+	}{
+		{"select(home.city, (work.city))", "work.city"},
+		{"select((lower(name)))", "lower(name)"},
+		{"take((2.0))", "2.0"},
+		{"take((age))", "age"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.source, func(t *testing.T) {
+			tree := parsePipeline(t, tt.source)
+			plan, err := CompilePipeline(tree)
+			if plan != nil {
+				t.Fatal("expected no plan on error")
+			}
+
+			var compileErr *Error
+			if !errors.As(err, &compileErr) {
+				t.Fatalf("got error %v, want *Error", err)
+			}
+
+			start := strings.Index(tt.source, tt.highlight)
+			end := start + len(tt.highlight)
+			if compileErr.Span.Start.Offset != start || compileErr.Span.End.Offset != end {
+				t.Fatalf("got span [%d, %d), want [%d, %d)",
+					compileErr.Span.Start.Offset, compileErr.Span.End.Offset, start, end)
+			}
+		})
+	}
+}
+
+func TestCompilePipelineGroupedTakeOverflow(t *testing.T) {
+	tokens, err := lexer.Lex("take((9223372036854775808))")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tree, err := pipeline.Parse(tokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plan, err := CompilePipeline(tree)
+	if plan != nil {
+		t.Fatal("expected no plan on error")
+	}
+
+	var compileErr *Error
+	if !errors.As(err, &compileErr) {
+		t.Fatalf("got error %v, want *Error", err)
+	}
+
+	if compileErr.Span != tokens[3].Span {
+		t.Fatalf("got span %+v, want %+v", compileErr.Span, tokens[3].Span)
+	}
+
+	if !errors.Is(err, strconv.ErrRange) {
+		t.Fatalf("got error %v, want strconv.ErrRange", err)
+	}
+}
+
+func TestCompilePipelineIndependentOfAST(t *testing.T) {
+	tree := parsePipeline(t, "where(active).select((address.city)).take(2)")
+	plan, err := CompilePipeline(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	predicateField, ok := tree.Stages[0].Args[0].(*ast.Field)
+	if !ok {
+		t.Fatal("expected predicate field")
+	}
+
+	group, ok := tree.Stages[1].Args[0].(*ast.Group)
+	if !ok {
+		t.Fatal("expected grouped projection")
+	}
+
+	projectionField, ok := group.Inner.(*ast.Field)
+	if !ok {
+		t.Fatal("expected projection field")
+	}
+
+	// Mutate only after compilation has finished.
+	predicateField.Parts[0] = "changed"
+	projectionField.Parts[0] = "changed"
+	projectionField.Parts[1] = "changed"
+
+	steps := plan.Steps()
+	item := core.Item{
+		"active":  true,
+		"address": map[string]any{"city": "York"},
+	}
+
+	keep, err := steps[0].Predicate(item)
+	if err != nil || keep != true {
+		t.Fatalf("predicate returned %v, %v", keep, err)
+	}
+
+	city, err := steps[1].Projection[0].Eval(item)
+	if err != nil || city != "York" {
+		t.Fatalf("projection returned %v, %v", city, err)
+	}
+}
+
+func TestCompilePipelineOversizedTakeDiagnostic(t *testing.T) {
+	digits := strings.Repeat("9", 5000)
+	tokens, err := lexer.Lex("take(" + digits + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tree, err := pipeline.Parse(tokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plan, err := CompilePipeline(tree)
+	if plan != nil {
+		t.Fatal("expected no plan on error")
+	}
+
+	var compileErr *Error
+	if !errors.As(err, &compileErr) {
+		t.Fatalf("got error %v, want *Error", err)
+	}
+
+	if !errors.Is(err, strconv.ErrRange) {
+		t.Fatalf("got error %v, want strconv.ErrRange", err)
+	}
+
+	if compileErr.Span != tokens[2].Span {
+		t.Fatalf("got span %+v, want %+v", compileErr.Span, tokens[2].Span)
+	}
+
+	message := err.Error()
+	if len(message) > 200 || strings.Contains(message, digits) {
+		t.Fatalf("diagnostic is too long: %d bytes", len(message))
+	}
+
+	if !strings.HasPrefix(message, "stage 1 (take): ") ||
+		!strings.Contains(message, "line 1, column 6") {
+		t.Fatalf("missing stage or location: %q", message)
+	}
+}
+
+func TestCompilePipelinePreservesStageOrder(t *testing.T) {
+	tests := []struct {
+		source string
+		want   []core.StepKind
+	}{
+		{
+			source: "take(2).where(active)",
+			want:   []core.StepKind{core.Limit, core.Filter},
+		},
+		{
+			source: "where(active).take(2)",
+			want:   []core.StepKind{core.Filter, core.Limit},
+		},
+		{
+			source: "take(0).select(name)",
+			want:   []core.StepKind{core.Limit, core.Project},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.source, func(t *testing.T) {
+			tree := parsePipeline(t, tt.source)
+			plan, err := CompilePipeline(tree)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			steps := plan.Steps()
+			if len(steps) != len(tt.want) {
+				t.Fatalf("got %d steps, want %d", len(steps), len(tt.want))
+			}
+
+			for i, want := range tt.want {
+				if steps[i].Kind != want {
+					t.Fatalf("step %d: got kind %v, want %v", i+1, steps[i].Kind, want)
+				}
+			}
+		})
+	}
+}
+
+func TestCompilePipelineProjectionBeforeFilter(t *testing.T) {
+	tree := parsePipeline(t, "select(name).where(age > 18)")
+	plan, err := CompilePipeline(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	steps := plan.Steps()
+	if len(steps) != 2 || steps[0].Kind != core.Project || steps[1].Kind != core.Filter {
+		t.Fatalf("unexpected steps: %+v", steps)
+	}
+
+	// Simulate the record produced by the projection.
+	projected := core.Item{"name": "Sam"}
+	_, err = steps[1].Predicate(projected)
+	if err == nil {
+		t.Fatal("expected an error for the missing age field")
+	}
+}
+
+func TestCompilePipelineProjectionNames(t *testing.T) {
+	tests := []struct {
+		source string
+		want   [][]string
+	}{
+		{"select(name, Name)", [][]string{{"name", "Name"}}},
+		{"select(name).select(name)", [][]string{{"name"}, {"name"}}},
+		{"select(((address.city)))", [][]string{{"city"}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.source, func(t *testing.T) {
+			tree := parsePipeline(t, tt.source)
+			plan, err := CompilePipeline(tree)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			steps := plan.Steps()
+			if len(steps) != len(tt.want) {
+				t.Fatalf("got %d steps, want %d", len(steps), len(tt.want))
+			}
+
+			for i, names := range tt.want {
+				fields := steps[i].Projection
+				if steps[i].Kind != core.Project || len(fields) != len(names) {
+					t.Fatalf("unexpected step %d: %+v", i+1, steps[i])
+				}
+
+				for j, name := range names {
+					if fields[j].Name != name || fields[j].Eval == nil {
+						t.Fatalf("unexpected projection %d: %+v", j+1, fields[j])
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCompilePipelineRequiresStages(t *testing.T) {
+	trees := []*ast.Pipeline{
+		nil,
+		{},
+	}
+
+	for _, tree := range trees {
+		plan, err := CompilePipeline(tree)
+		if err == nil || plan != nil {
+			t.Fatalf("got plan %v and error %v; want no plan and an error", plan, err)
+		}
+	}
+}
+
+func TestCompilePipelineSelect(t *testing.T) {
+	tree := parsePipeline(t, "where(active).select((address.city), name)")
+	plan, err := CompilePipeline(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	steps := plan.Steps()
+	if len(steps) != 2 || steps[1].Kind != core.Project {
+		t.Fatalf("unexpected steps: %+v", steps)
+	}
+
+	if steps[1].Span != tree.Stages[1].Range {
+		t.Fatalf("unexpected projection span: %+v", steps[1].Span)
+	}
+
+	fields := steps[1].Projection
+	if len(fields) != 2 ||
+		fields[0].Name != "city" ||
+		fields[1].Name != "name" {
+		t.Fatalf("unexpected projections: %+v", fields)
+	}
+
+	item := core.Item{
+		"address": map[string]any{
+			"city": "York",
+		},
+		"city": "London",
+		"name": "Sam",
+	}
+
+	for i, want := range []string{"York", "Sam"} {
+		if fields[i].Eval == nil {
+			t.Fatalf("projection %d has no evaluator", i)
+		}
+
+		got, err := fields[i].Eval(item)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got != want {
+			t.Fatalf("projection %d: got %v, want %q", i, got, want)
+		}
+	}
+}
+
+func TestCompilePipelineSelectArityContext(t *testing.T) {
+	tree := parsePipeline(t, "where(active).select()")
+	plan, err := CompilePipeline(tree)
+	if plan != nil {
+		t.Fatal("expected no plan on error")
+	}
+
+	var compileErr *Error
+	if !errors.As(err, &compileErr) {
+		t.Fatalf("got error %v, want *Error", err)
+	}
+
+	if compileErr.Stage != "select" || compileErr.StageIndex != 2 ||
+		compileErr.Span != tree.Stages[1].Name.Span {
+		t.Fatalf("unexpected error context: %+v", compileErr)
+	}
+}
+
+func TestCompilePipelineSelectErrors(t *testing.T) {
+	tests := []struct {
+		source    string
+		wantError string
+		first     int
+		last      int
+	}{
+		{
+			source:    "select()",
+			wantError: "at least one argument",
+			first:     0,
+			last:      0,
+		},
+		{
+			source:    "select(name, name)",
+			wantError: "duplicate projection name",
+			first:     4,
+			last:      4,
+		},
+		{
+			source:    "select(lower(name))",
+			wantError: "field paths",
+			first:     2,
+			last:      5,
+		},
+		{
+			source:    "where(active).select(home.city, work.city)",
+			wantError: "duplicate projection name",
+			first:     11,
+			last:      13,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.source, func(t *testing.T) {
+			tokens, err := lexer.Lex(tt.source)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			tree, err := pipeline.Parse(tokens)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			plan, err := CompilePipeline(tree)
+			if plan != nil {
+				t.Fatal("expected no plan on error")
+			}
+
+			var compileErr *Error
+			if !errors.As(err, &compileErr) {
+				t.Fatalf("got error %v, want *Error", err)
+			}
+
+			if !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("got error %q, want %q", err, tt.wantError)
+			}
+
+			wantStart := tokens[tt.first].Span.Start
+			wantEnd := tokens[tt.last].Span.End
+			if compileErr.Span.Start != wantStart || compileErr.Span.End != wantEnd {
+				t.Fatalf("got span %+v, want [%+v, %+v)",
+					compileErr.Span, wantStart, wantEnd)
+			}
+		})
+	}
+}
+
+func TestCompilePipelineTake(t *testing.T) {
+	tests := []struct {
+		source string
+		want   int64
+	}{
+		{"take(0)", 0},
+		{"take((2))", 2},
+		{"take(9223372036854775807)", 9223372036854775807},
+		{"take(((0)))", 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.source, func(t *testing.T) {
+			tree := parsePipeline(t, tt.source)
+			plan, err := CompilePipeline(tree)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			steps := plan.Steps()
+			if len(steps) != 1 || steps[0].Kind != core.Limit {
+				t.Fatalf("unexpected steps: %+v", steps)
+			}
+
+			if steps[0].Limit != tt.want || steps[0].Span != tree.Stages[0].Range {
+				t.Fatalf("unexpected limit step: %+v", steps[0])
+			}
+		})
+	}
+}
+
+func TestCompilePipelineTakeErrors(t *testing.T) {
+	tests := []struct {
+		source    string
+		stageSpan bool
+		wantRange bool
+	}{
+		{
+			source:    "take()",
+			stageSpan: true,
+		},
+		{
+			source:    "take(1,2)",
+			stageSpan: true,
+		},
+		{source: "take(2.0)"},
+		{source: "take(2e0)"},
+		{source: "take(-0)"},
+		{source: "take(age)"},
+		{source: "take(1+1)"},
+		{
+			source:    "take(9223372036854775808)",
+			wantRange: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.source, func(t *testing.T) {
+			tree := parsePipeline(t, tt.source)
+			plan, err := CompilePipeline(tree)
+			if plan != nil {
+				t.Fatal("expected no plan on error")
+			}
+
+			var compileErr *Error
+			if !errors.As(err, &compileErr) {
+				t.Fatalf("got error %v, want *Error", err)
+			}
+
+			wantSpan := tree.Stages[0].Name.Span
+			if !tt.stageSpan {
+				wantSpan = tree.Stages[0].Args[0].Span()
+			}
+
+			if compileErr.Span != wantSpan {
+				t.Fatalf("got span %+v, want %+v", compileErr.Span, wantSpan)
+			}
+
+			if tt.wantRange && !errors.Is(err, strconv.ErrRange) {
+				t.Fatalf("got error %v, want strconv.ErrRange", err)
+			}
+		})
+	}
+}
+
+func TestCompilePipelineUnsupportedStages(t *testing.T) {
+	tests := []struct {
+		source    string
+		wantError string
+		stage     int // Zero-based index into tree.Stages.
+	}{
+		{
+			source:    "unknown()",
+			wantError: "unknown stage",
+			stage:     0,
+		},
+		{
+			source:    "Where(x)",
+			wantError: "unknown stage",
+			stage:     0,
+		},
+		{
+			source:    "count()",
+			wantError: "unsupported stage",
+			stage:     0,
+		},
+		{
+			source:    "where(active).skip(1)",
+			wantError: "unsupported stage",
+			stage:     1,
+		},
+		{
+			source:    "orderBy(age)",
+			wantError: "unsupported stage",
+			stage:     0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.source, func(t *testing.T) {
+			tree := parsePipeline(t, tt.source)
+			plan, err := CompilePipeline(tree)
+			if plan != nil {
+				t.Fatal("expected no plan on error")
+			}
+
+			var compileErr *Error
+			if !errors.As(err, &compileErr) {
+				t.Fatalf("got error %v, want *Error", err)
+			}
+
+			if !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("got error %q, want %q", err, tt.wantError)
+			}
+
+			stage := tree.Stages[tt.stage]
+			if compileErr.Stage != stage.Name.Lexeme ||
+				compileErr.StageIndex != tt.stage+1 ||
+				compileErr.Span != stage.Name.Span {
+				t.Fatalf("unexpected error context: %+v", compileErr)
+			}
+		})
+	}
+}
+
+func TestCompilePipelineValidatesShortCircuitOperand(t *testing.T) {
+	tokens, err := lexer.Lex("where(false && unknown())")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tree, err := pipeline.Parse(tokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	plan, err := CompilePipeline(tree)
+	if plan != nil {
+		t.Fatal("expected no plan on error")
+	}
+
+	var compileErr *Error
+	if !errors.As(err, &compileErr) {
+		t.Fatalf("got error %v, want *Error", err)
+	}
+
+	if compileErr.Stage != "where" || compileErr.StageIndex != 1 {
+		t.Fatalf("unexpected stage context: %+v", compileErr)
+	}
+
+	if compileErr.Span != tokens[4].Span {
+		t.Fatalf("got span %+v, want %+v", compileErr.Span, tokens[4].Span)
+	}
+
+	if !strings.Contains(err.Error(), "unknown function") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestCompilePipelineWhere(t *testing.T) {
+	tree := parsePipeline(t, "where(age >= 18)")
+	plan, err := CompilePipeline(tree)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if plan == nil || plan.ResultKind() != core.Records {
+		t.Fatal("expected a record plan")
+	}
+
+	steps := plan.Steps()
+	if len(steps) != 1 {
+		t.Fatalf("got %d steps, want 1", len(steps))
+	}
+
+	if steps[0].Kind != core.Filter || steps[0].Span != tree.Stages[0].Range {
+		t.Fatalf("unexpected step: %+v", steps[0])
+	}
+
+	if steps[0].Predicate == nil {
+		t.Fatal("filter has no predicate")
+	}
+
+	for _, tt := range []struct {
+		age  int64
+		want bool
+	}{
+		{age: 18, want: true},
+		{age: 17, want: false},
+	} {
+		got, err := steps[0].Predicate(core.Item{"age": tt.age})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if got != tt.want {
+			t.Fatalf("age %d: got %v, want %v", tt.age, got, tt.want)
+		}
+	}
+}
+
+func TestCompilePipelineWhereErrors(t *testing.T) {
+	tests := []struct {
+		source    string
+		wantError string
+		wantToken int
+	}{
+		{
+			source:    "where()",
+			wantError: "exactly one argument",
+			wantToken: 0,
+		},
+		{
+			source:    "where(a,b)",
+			wantError: "exactly one argument",
+			wantToken: 0,
+		},
+		{
+			source:    "where(unknown())",
+			wantError: "unknown function",
+			wantToken: 2,
+		},
+		{
+			source:    "where(a).where(unknown())",
+			wantError: "unknown function",
+			wantToken: 7,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.source, func(t *testing.T) {
+			tokens, err := lexer.Lex(tt.source)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			tree, err := pipeline.Parse(tokens)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			plan, err := CompilePipeline(tree)
+			if plan != nil {
+				t.Fatal("expected no plan on error")
+			}
+
+			var compileErr *Error
+			if !errors.As(err, &compileErr) {
+				t.Fatalf("got error %v, want *Error", err)
+			}
+
+			if !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("got error %q, want %q", err, tt.wantError)
+			}
+
+			if compileErr.Span != tokens[tt.wantToken].Span {
+				t.Fatalf("got span %+v, want %+v", compileErr.Span, tokens[tt.wantToken].Span)
+			}
+		})
+	}
+}
+
+func TestOversizedExpressionLiteralDiagnostics(t *testing.T) {
+	digits := strings.Repeat("9", 5000)
+	tests := []struct {
+		name   string
+		source string
+	}{
+		{
+			name:   "integer",
+			source: digits,
+		},
+		{
+			name:   "float",
+			source: digits + ".0",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			run, err := compileSource(tt.source)
+			if run != nil {
+				t.Fatal("expected no evaluator on error")
+			}
+
+			var compileErr *Error
+			if !errors.As(err, &compileErr) {
+				t.Fatalf("got error %v, want *Error", err)
+			}
+
+			if !errors.Is(err, strconv.ErrRange) {
+				t.Fatalf("got error %v, want strconv.ErrRange", err)
+			}
+
+			if compileErr.Stage != "" || compileErr.StageIndex != 0 {
+				t.Fatalf("unexpected stage context: %+v", compileErr)
+			}
+
+			if compileErr.Span.Start.Offset != 0 ||
+				compileErr.Span.End.Offset != len(tt.source) {
+				t.Fatalf("unexpected span: %+v", compileErr.Span)
+			}
+
+			message := err.Error()
+			if len(message) > 200 || strings.Contains(message, tt.source) {
+				t.Fatalf("diagnostic is too long: %d bytes", len(message))
+			}
+
+			if !strings.Contains(message, "line 1, column 1") {
+				t.Fatalf("missing location: %q", message)
+			}
+		})
+	}
+}
+
+func parsePipeline(t testing.TB, source string) *ast.Pipeline {
+	t.Helper()
+
+	tokens, err := lexer.Lex(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tree, err := pipeline.Parse(tokens)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tree
+}

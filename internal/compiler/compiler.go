@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -16,18 +17,30 @@ import (
 
 // Error describes a compilation error and its source location.
 type Error struct {
-	Cause error
-	Span  token.Span
+	Cause      error
+	Message    string // Optional display message; an empty message uses Cause.
+	Span       token.Span
+	Stage      string // Stage name, empty for standalone expressions.
+	StageIndex int    // One-based stage index, zero when unavailable.
 }
 
-// Error formats the cause and its starting position.
+// Error formats the cause, source position and optional stage context.
 func (e *Error) Error() string {
-	return fmt.Sprintf(
-		"%v at line %d, column %d",
-		e.Cause,
+	detail := e.Message
+	if detail == "" {
+		detail = fmt.Sprint(e.Cause)
+	}
+
+	message := fmt.Sprintf(
+		"%s at line %d, column %d",
+		detail,
 		e.Span.Start.Line,
 		e.Span.Start.Column,
 	)
+	if e.StageIndex != 0 {
+		return fmt.Sprintf("stage %d (%s): %s", e.StageIndex, e.Stage, message)
+	}
+	return message
 }
 
 // Unwrap returns the underlying compilation error.
@@ -64,10 +77,15 @@ func CompileExpression(expr ast.Expr) (core.EvalFunc, error) {
 	case *ast.Literal:
 		run, err := compileLiteral(node)
 		if err != nil {
-			return nil, &Error{
+			compileErr := &Error{
 				Cause: err,
 				Span:  node.Range,
 			}
+
+			if node.Kind == token.Number && errors.Is(err, strconv.ErrRange) {
+				compileErr.Message = "numeric literal is out of range"
+			}
+			return nil, compileErr
 		}
 		return run, nil
 
