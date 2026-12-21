@@ -1,6 +1,7 @@
 package eval
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"math/big"
@@ -38,6 +39,24 @@ func Add(left, right any) (any, error) {
 
 // CompareNumbers compares int64 and float64 values without losing precision.
 func CompareNumbers(left, right any) (int, error) {
+	switch a := left.(type) {
+	case int64:
+		b, ok := right.(int64)
+		if ok {
+			return cmp.Compare(a, b), nil
+		}
+
+	case float64:
+		b, ok := right.(float64)
+		if ok {
+			if math.IsNaN(a) || math.IsInf(a, 0) ||
+				math.IsNaN(b) || math.IsInf(b, 0) {
+				return 0, fmt.Errorf("number must be finite")
+			}
+			return cmp.Compare(a, b), nil
+		}
+	}
+
 	a, err := numberRat(left)
 	if err != nil {
 		return 0, err
@@ -47,7 +66,6 @@ func CompareNumbers(left, right any) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-
 	return a.Cmp(b), nil
 }
 
