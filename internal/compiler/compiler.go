@@ -163,10 +163,25 @@ func compileCall(node *ast.Call) (core.EvalFunc, error) {
 	name := node.Name.Lexeme
 	span := node.Name.Span
 
-	function, arity, err := eval.ResolveBuiltin(name)
+	builtin, err := eval.ResolveBuiltin(name)
 	if err != nil {
 		return nil, &Error{
 			Cause: err,
+			Span:  span,
+		}
+	}
+
+	var arity int
+	switch {
+	case builtin.Unary != nil && builtin.Binary == nil:
+		arity = 1
+
+	case builtin.Binary != nil && builtin.Unary == nil:
+		arity = 2
+
+	default:
+		return nil, &Error{
+			Cause: fmt.Errorf("invalid built-in definition for %q", name),
 			Span:  span,
 		}
 	}
@@ -183,26 +198,48 @@ func compileCall(node *ast.Call) (core.EvalFunc, error) {
 		}
 	}
 
-	args := make([]core.EvalFunc, len(node.Args))
-	for i, arg := range node.Args {
-		compiled, err := CompileExpression(arg)
-		if err != nil {
-			return nil, err
-		}
-		args[i] = compiled
+	first, err := CompileExpression(node.Args[0])
+	if err != nil {
+		return nil, err
 	}
 
-	return func(item core.Item) (any, error) {
-		values := make([]any, len(args))
-		for i, arg := range args {
-			value, err := arg(item)
+	if arity == 1 {
+		operation := builtin.Unary
+		return func(item core.Item) (any, error) {
+			arg, err := first(item)
 			if err != nil {
 				return nil, err
 			}
-			values[i] = value
+
+			value, err := operation(arg)
+			if err != nil {
+				return nil, &eval.Error{
+					Cause: err,
+					Span:  span,
+				}
+			}
+			return value, nil
+		}, nil
+	}
+
+	second, err := CompileExpression(node.Args[1])
+	if err != nil {
+		return nil, err
+	}
+
+	operation := builtin.Binary
+	return func(item core.Item) (any, error) {
+		left, err := first(item)
+		if err != nil {
+			return nil, err
 		}
 
-		value, err := function(values)
+		right, err := second(item)
+		if err != nil {
+			return nil, err
+		}
+
+		value, err := operation(left, right)
 		if err != nil {
 			return nil, &eval.Error{
 				Cause: err,

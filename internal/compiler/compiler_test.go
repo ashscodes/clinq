@@ -534,6 +534,44 @@ func TestCallErrorSpan(t *testing.T) {
 	}
 }
 
+func TestCallEvaluatesArgumentsBeforeCheckingTypes(t *testing.T) {
+	run, err := compileSource("contains(1, missing)")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := run(core.Item{})
+	if got != nil {
+		t.Errorf("got %v, want nil", got)
+	}
+
+	evalErr, ok := errors.AsType[*eval.Error](err)
+	if !ok {
+		t.Fatalf("got error %v, want *eval.Error", err)
+	}
+
+	want := token.Span{
+		Start: token.Position{
+			Offset: 12,
+			Line:   1,
+			Column: 13,
+		},
+		End: token.Position{
+			Offset: 19,
+			Line:   1,
+			Column: 20,
+		},
+	}
+
+	if evalErr.Span != want {
+		t.Errorf("got span %+v, want %+v", evalErr.Span, want)
+	}
+
+	if !strings.Contains(err.Error(), `field "missing" not found`) {
+		t.Errorf("got error %v, want missing field", err)
+	}
+}
+
 func TestCompileAddition(t *testing.T) {
 	run, err := compileSource("age + 5")
 	if err != nil {

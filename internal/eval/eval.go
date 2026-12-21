@@ -8,6 +8,12 @@ import (
 	"github.com/ashscodes/clinq/internal/token"
 )
 
+// Builtin holds a function with one or two arguments.
+type Builtin struct {
+	Binary func(any, any) (any, error)
+	Unary  func(any) (any, error)
+}
+
 // Error describes an evaluation error and its source location.
 type Error struct {
 	Cause error
@@ -29,35 +35,17 @@ func (e *Error) Unwrap() error {
 	return e.Cause
 }
 
-// ResolveBuiltin resolves a function name and its required argument count.
-func ResolveBuiltin(name string) (func([]any) (any, error), int, error) {
+// ResolveBuiltin resolves a function name.
+func ResolveBuiltin(name string) (Builtin, error) {
 	switch name {
 	case "contains":
-		return func(args []any) (any, error) {
-			if len(args) != 2 {
-				return nil, fmt.Errorf("contains expects 2 arguments, got %d", len(args))
-			}
-			return StringContains(args[0], args[1])
-		}, 2, nil
-
+		return Builtin{Binary: StringContains}, nil
 	case "len":
-		return func(args []any) (any, error) {
-			if len(args) != 1 {
-				return nil, fmt.Errorf("len expects 1 argument, got %d", len(args))
-			}
-			return StringLength(args[0])
-		}, 1, nil
-
+		return Builtin{Unary: StringLength}, nil
 	case "lower":
-		return func(args []any) (any, error) {
-			if len(args) != 1 {
-				return nil, fmt.Errorf("lower expects 1 argument, got %d", len(args))
-			}
-			return StringLower(args[0])
-		}, 1, nil
-
+		return Builtin{Unary: StringLower}, nil
 	default:
-		return nil, 0, fmt.Errorf("unknown function %q", name)
+		return Builtin{}, fmt.Errorf("unknown function %q", name)
 	}
 }
 
