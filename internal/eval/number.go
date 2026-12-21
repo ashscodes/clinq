@@ -7,6 +7,8 @@ import (
 	"math/big"
 )
 
+const exactIntegerLimit = 1 << 53
+
 // Add adds numbers, rejecting overflow and inexact integer promotion.
 func Add(left, right any) (any, error) {
 	a, leftInt := left.(int64)
@@ -185,6 +187,10 @@ func exactFloat(value any) (float64, error) {
 	switch v := value.(type) {
 	case int64:
 		converted := float64(v)
+		if v >= -exactIntegerLimit && v <= exactIntegerLimit {
+			return converted, nil
+		}
+
 		order, err := CompareNumbers(v, converted)
 		if err != nil {
 			return 0, err

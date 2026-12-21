@@ -626,6 +626,84 @@ func TestDivide(t *testing.T) {
 	}
 }
 
+func TestExactFloatIntegerBoundaries(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   int64
+		want    float64
+		wantErr bool
+	}{
+		{
+			"positive boundary",
+			1 << 53,
+			1 << 53,
+			false,
+		},
+		{
+			"negative boundary",
+			-(1 << 53),
+			-(1 << 53),
+			false,
+		},
+		{
+			"positive inexact",
+			1<<53 + 1,
+			0,
+			true,
+		},
+		{
+			"negative inexact",
+			-(1<<53 + 1),
+			0,
+			true,
+		},
+		{
+			"positive exact beyond",
+			1<<53 + 2,
+			1<<53 + 2,
+			false,
+		},
+		{
+			"negative exact beyond",
+			-(1<<53 + 2),
+			-(1<<53 + 2),
+			false,
+		},
+		{
+			"minimum",
+			math.MinInt64,
+			float64(math.MinInt64),
+			false,
+		},
+		{
+			"maximum",
+			math.MaxInt64,
+			0,
+			true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := exactFloat(tc.value)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected a precision-loss error")
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got != tc.want {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestMultiply(t *testing.T) {
 	tests := []struct {
 		name    string
