@@ -7,57 +7,133 @@ import (
 )
 
 func BenchmarkCompareNumbers(b *testing.B) {
-    cases := []struct {
-        name       string
-        left       any
-        right      any
-        want int
-    }{
-        {
+	cases := []struct {
+		name  string
+		left  any
+		right any
+		want  int
+	}{
+		{
 			"IntInt",
 			int64(26),
 			int64(18),
 			1,
 		},
-        {
+		{
 			"FloatFloat",
 			26.0,
 			18.0,
 			1,
 		},
-        {
+		{
 			"IntFloat",
 			int64(26),
 			18.0,
 			1,
 		},
-        {
+		{
 			"FloatInt",
 			26.0,
 			int64(18),
 			1,
 		},
-        {
+		{
 			"MixedBoundary",
 			int64(9007199254740993),
 			9007199254740992.0,
 			1,
 		},
-    }
+	}
 
-    for _, tc := range cases {
-        b.Run(tc.name, func(b *testing.B) {
-            got, err := CompareNumbers(tc.left, tc.right)
-            if err != nil || got != tc.want {
-                b.Fatalf("got %d, %v, want %d", got, err, tc.want)
-            }
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			got, err := CompareNumbers(tc.left, tc.right)
+			if err != nil || got != tc.want {
+				b.Fatalf("got %d, %v, want %d", got, err, tc.want)
+			}
 
-            b.ReportAllocs()
-            for b.Loop() {
-                CompareNumbers(tc.left, tc.right)
-            }
-        })
-    }
+			b.ReportAllocs()
+			for b.Loop() {
+				CompareNumbers(tc.left, tc.right)
+			}
+		})
+	}
+}
+
+func BenchmarkExactFloat(b *testing.B) {
+	cases := []struct {
+		name    string
+		input   any
+		want    float64
+		wantErr bool
+	}{
+		{
+			"Float",
+			18.5,
+			18.5,
+			false,
+		},
+		{
+			"SmallInt",
+			int64(18),
+			18,
+			false,
+		},
+		{
+			"NegativeInt",
+			int64(-18),
+			-18,
+			false,
+		},
+		{
+			"Boundary",
+			int64(1 << 53),
+			1 << 53,
+			false,
+		},
+		{
+			"Inexact",
+			int64(1<<53 + 1),
+			0,
+			true,
+		},
+		{
+			"LargeExact",
+			int64(1<<53 + 2),
+			1<<53 + 2,
+			false,
+		},
+		{
+			"Minimum",
+			int64(math.MinInt64),
+			float64(math.MinInt64),
+			false,
+		},
+		{
+			"Maximum",
+			int64(math.MaxInt64),
+			0,
+			true,
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			got, err := exactFloat(tc.input)
+			if tc.wantErr {
+				if err == nil {
+					b.Fatal("expected a precision-loss error")
+				}
+			} else if err != nil || got != tc.want {
+				b.Fatalf("got %v, %v; want %v", got, err, tc.want)
+			}
+
+			b.ReportAllocs()
+			for b.Loop() {
+				exactFloat(tc.input)
+			}
+		})
+	}
 }
 
 func FuzzCheckedArithmetic(f *testing.F) {
