@@ -18,6 +18,160 @@ import (
 	"github.com/ashscodes/clinq/internal/token"
 )
 
+func BenchmarkCompileExpression(b *testing.B) {
+	tokens, err := lexer.Lex("age >= 18")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	cursor, err := parser.NewCursor(tokens)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	tree, err := expression.Parse(cursor)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	_, err = cursor.Expect(token.EOF, "expected end of expression")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	_, err = CompileExpression(tree)
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		CompileExpression(tree)
+	}
+}
+
+func BenchmarkEvaluateBuiltin(b *testing.B) {
+	cases := []struct {
+		name   string
+		source string
+		want   any
+	}{
+		{
+			"Field",
+			"name",
+			"BLUEBIRD",
+		},
+		{
+			"Length",
+			"len(name)",
+			int64(8),
+		},
+		{
+			"Contains",
+			`contains(name, "BLUE")`,
+			true,
+		},
+		{
+			"Lower",
+			"lower(name)",
+			"bluebird",
+		},
+		{
+			"Nested",
+			`contains(lower(name), "blue")`,
+			true,
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			run, err := compileSource(tc.source)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			item := core.Item{
+				"name": "BLUEBIRD",
+			}
+
+			got, err := run(item)
+			if err != nil || got != tc.want {
+				b.Fatalf("got %v (%T), %v; want %v (%T)", got, got, err, tc.want, tc.want)
+			}
+
+			b.ReportAllocs()
+			for b.Loop() {
+				run(item)
+			}
+		})
+	}
+}
+
+func BenchmarkEvaluateExpression(b *testing.B) {
+	run, err := compileSource("age >= 18")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	item := core.Item{
+		"age": int64(26),
+	}
+
+	got, err := run(item)
+	if err != nil || got != true {
+		b.Fatalf("got %v, %v; want true", got, err)
+	}
+
+	b.ReportAllocs()
+	for b.Loop() {
+		run(item)
+	}
+}
+
+func BenchmarkEvaluateShortCircuit(b *testing.B) {
+	run, err := compileSource("active && age >= 18")
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		item core.Item
+		want bool
+	}{
+		{
+			"Skipped",
+			core.Item{
+				"active": false,
+				"age":    int64(26),
+			},
+			false,
+		},
+		{
+			"Evaluated",
+			core.Item{
+				"active": true,
+				"age":    int64(26),
+			},
+			true,
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			got, err := run(tc.item)
+			if err != nil || got != tc.want {
+				b.Fatalf("got %v, %v; want %v", got, err, tc.want)
+			}
+
+			b.ReportAllocs()
+			for b.Loop() {
+				run(tc.item)
+			}
+		})
+	}
+}
+
 func FuzzCompile(f *testing.F) {
 	seeds := []string{
 		"",
