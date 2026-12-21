@@ -2,8 +2,107 @@ package eval
 
 import (
 	"math"
+	"math/big"
 	"testing"
 )
+
+func BenchmarkCompareNumbers(b *testing.B) {
+    cases := []struct {
+        name       string
+        left       any
+        right      any
+        want int
+    }{
+        {
+			"IntInt",
+			int64(26),
+			int64(18),
+			1,
+		},
+        {
+			"FloatFloat",
+			26.0,
+			18.0,
+			1,
+		},
+        {
+			"IntFloat",
+			int64(26),
+			18.0,
+			1,
+		},
+        {
+			"FloatInt",
+			26.0,
+			int64(18),
+			1,
+		},
+        {
+			"MixedBoundary",
+			int64(9007199254740993),
+			9007199254740992.0,
+			1,
+		},
+    }
+
+    for _, tc := range cases {
+        b.Run(tc.name, func(b *testing.B) {
+            got, err := CompareNumbers(tc.left, tc.right)
+            if err != nil || got != tc.want {
+                b.Fatalf("got %d, %v, want %d", got, err, tc.want)
+            }
+
+            b.ReportAllocs()
+            for b.Loop() {
+                CompareNumbers(tc.left, tc.right)
+            }
+        })
+    }
+}
+
+func FuzzCheckedArithmetic(f *testing.F) {
+	seeds := [][2]int64{
+		{0, 0},
+		{1, -1},
+		{-7, 3},
+		{math.MaxInt64, 1},
+		{math.MinInt64, -1},
+		{math.MinInt64, 1},
+		{math.MaxInt64, -1},
+		{math.MinInt64, 0},
+		{math.MinInt64, math.MaxInt64},
+		{3037000499, 3037000499},
+		{3037000500, 3037000500},
+		{-3037000500, 3037000500},
+		{-3037000500, -3037000500},
+	}
+
+	for _, pair := range seeds {
+		f.Add(pair[0], pair[1])
+	}
+
+	f.Fuzz(func(t *testing.T, x, y int64) {
+		a, b := big.NewInt(x), big.NewInt(y)
+		check := func(op string, run func(any, any) (any, error), want *big.Int) {
+			t.Helper()
+			got, err := run(x, y)
+			if !want.IsInt64() {
+				if err == nil || got != nil {
+					t.Fatalf("%d %s %d: got %v, %v, want nil and overflow", x, op, y, got, err)
+				}
+				return
+			}
+
+			if err != nil || got != want.Int64() {
+				t.Fatalf("%d %s %d: got %v (%T), %v, want int64(%s)", x, op, y, got, got, err, want)
+			}
+		}
+
+		check("+", Add, new(big.Int).Add(a, b))
+		check("-", Subtract, new(big.Int).Sub(a, b))
+		check("*", Multiply, new(big.Int).Mul(a, b))
+	})
+}
 
 func TestAdd(t *testing.T) {
 	tests := []struct {
