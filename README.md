@@ -108,15 +108,20 @@ Field names are case-sensitive. A field containing `null` is distinct from a mis
 
 ## Performance
 
-Each measurement covers one evaluation of a precompiled expression against an in-memory record. The [expression benchmarks](internal/compiler/compiler_test.go) use `age = 26` or `name = "BLUEBIRD"`. Allocation profiling helped identify and remove a temporary argument slice from each built-in call.
+The [expression benchmarks](internal/compiler/compiler_test.go) measure one evaluation of a precompiled expression against an in-memory record. All four numeric comparisons below ran without heap allocations.
 
-| Expression | ns/op | B/op | allocs/op |
-| --- | ---: | ---: | ---: |
-| `name` | 17.53 | 0 | 0 |
-| `age >= 18` | 20.69 | 0 | 0 |
-| `len(name)` | 32.12 | 0 | 0 |
-| `contains(name, "BLUE")` | 37.01 | 0 | 0 |
-| `contains(lower(name), "blue")` | 90.08 | 24 | 2 |
+| Expression | Record field | ns/op | B/op | allocs/op |
+| --- | --- | ---: | ---: | ---: |
+| `price > 100` | `price = int64(125)` | 20.12 | 0 | 0 |
+| `price > 100.0` | `price = float64(125.5)` | 20.48 | 0 | 0 |
+| `price > 100.0` | `price = int64(125)` | 21.39 | 0 | 0 |
+| `price > 100` | `price = float64(125.5)` | 21.60 | 0 | 0 |
+| `name` | `name = "BLUEBIRD"` | 17.53 | 0 | 0 |
+| `len(name)` | `name = "BLUEBIRD"` | 32.12 | 0 | 0 |
+| `contains(name, "BLUE")` | `name = "BLUEBIRD"` | 37.01 | 0 | 0 |
+| `contains(lower(name), "blue")` | `name = "BLUEBIRD"` | 90.08 | 24 | 2 |
+
+For mixed numeric comparisons, every integer from −2⁵³ through 2⁵³ can be converted exactly to `float64`. Outside that range, the evaluator uses exact rational comparison, which can allocate.
 
 Results are medians of ten runs on an Apple M1 Pro (darwin/arm64). They exclude compilation and I/O. Timings and allocations can vary with hardware, Go version and input data. [Run the benchmarks](#benchmarks) to compare results on your machine.
 
@@ -191,11 +196,18 @@ go test ./internal/lexer -run='^$' -fuzz='^FuzzLexer$' -fuzztime=30s
 go test ./internal/parser/expression -run='^$' -fuzz='^FuzzExpression$' -fuzztime=30s
 go test ./internal/compiler -run='^$' -fuzz='^FuzzCompile$' -fuzztime=30s
 go test ./internal/eval -run='^$' -fuzz='^FuzzCheckedArithmetic$' -fuzztime=30s
+go test ./internal/eval -run='^$' -fuzz='^FuzzCompareMixedNumbers$' -fuzztime=30s
 ```
 
 ### Benchmarks
 
-The benchmarks measure compilation separately from per-record evaluation. They also cover numeric comparisons, integer promotion, built-in functions and short-circuit evaluation.
+To run the [performance examples](#performance), benchmark the compiled comparisons and built-in calls together.
+
+```sh
+go test ./internal/compiler -run='^$' -bench='^BenchmarkEvaluate(Expression|Builtin)$' -benchmem
+```
+
+The full suite also measures compilation, numeric comparisons, integer promotion and short-circuit evaluation.
 
 ```sh
 go test ./internal/eval ./internal/compiler -run='^$' -bench=. -benchmem

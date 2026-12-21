@@ -180,6 +180,82 @@ func FuzzCheckedArithmetic(f *testing.F) {
 	})
 }
 
+func FuzzCompareMixedNumbers(f *testing.F) {
+	seeds := []struct {
+		integer int64
+		float   float64
+	}{
+		{
+			0,
+			math.Copysign(0, -1),
+		},
+		{
+			18,
+			18.5,
+		},
+		{
+			-18,
+			-18.5,
+		},
+		{
+			1 << 53,
+			1 << 53,
+		},
+		{
+			1<<53 + 1,
+			1 << 53,
+		},
+		{
+			-(1<<53 + 1),
+			-(1 << 53),
+		},
+		{
+			math.MaxInt64,
+			float64(math.MaxInt64),
+		},
+		{
+			math.MinInt64,
+			float64(math.MinInt64),
+		},
+		{
+			1,
+			math.SmallestNonzeroFloat64,
+		},
+		{
+			1,
+			math.MaxFloat64,
+		},
+	}
+
+	for _, seed := range seeds {
+		f.Add(seed.integer, seed.float)
+	}
+
+	f.Fuzz(func(t *testing.T, integer int64, floating float64) {
+		integerRat := new(big.Rat).SetInt64(integer)
+		floatRat := new(big.Rat).SetFloat64(floating)
+
+		intFirst, intErr := CompareNumbers(integer, floating)
+		floatFirst, floatErr := CompareNumbers(floating, integer)
+
+		if floatRat == nil {
+			if intErr == nil || floatErr == nil {
+				t.Fatalf("non-finite float: got errors %v and %v", intErr, floatErr)
+			}
+			return
+		}
+
+		want := integerRat.Cmp(floatRat)
+		if intErr != nil || intFirst != want {
+			t.Fatalf("int-float: got %d, %v; want %d", intFirst, intErr, want)
+		}
+
+		if floatErr != nil || floatFirst != -want {
+			t.Fatalf("float-int: got %d, %v; want %d", floatFirst, floatErr, -want)
+		}
+	})
+}
+
 func TestAdd(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -527,6 +603,131 @@ func TestCompareNumbers(t *testing.T) {
 
 			if got != tc.want {
 				t.Errorf("got %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCompareNumbersMixedOrders(t *testing.T) {
+	tests := []struct {
+		name    string
+		integer int64
+		float   float64
+		want    int
+		wantErr bool
+	}{
+		{
+			"less",
+			18,
+			18.5,
+			-1,
+			false,
+		},
+		{
+			"equal",
+			18,
+			18.0,
+			0,
+			false,
+		},
+		{
+			"negative",
+			-18,
+			-18.5,
+			1,
+			false,
+		},
+		{
+			"signed zero",
+			0,
+			math.Copysign(0, -1),
+			0,
+			false,
+		},
+		{
+			"boundary",
+			1 << 53,
+			1 << 53,
+			0,
+			false,
+		},
+		{
+			"inexact beyond",
+			1<<53 + 1,
+			1 << 53,
+			1,
+			false,
+		},
+		{
+			"exact beyond",
+			1<<53 + 2,
+			1 << 53,
+			1,
+			false,
+		},
+		{
+			"maximum",
+			math.MaxInt64,
+			float64(math.MaxInt64),
+			-1,
+			false,
+		},
+		{
+			"NaN",
+			1,
+			math.NaN(),
+			0,
+			true,
+		},
+		{
+			"infinity",
+			1,
+			math.Inf(1),
+			0,
+			true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			orders := []struct {
+				name  string
+				left  any
+				right any
+				want  int
+			}{
+				{
+					"int-float",
+					tc.integer,
+					tc.float,
+					tc.want,
+				},
+				{
+					"float-int",
+					tc.float,
+					tc.integer,
+					-tc.want,
+				},
+			}
+
+			for _, order := range orders {
+				t.Run(order.name, func(t *testing.T) {
+					got, err := CompareNumbers(order.left, order.right)
+					if tc.wantErr {
+						if err == nil {
+							t.Fatal("expected an error")
+						}
+						return
+					}
+
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					if got != order.want {
+						t.Errorf("got %d, want %d", got, order.want)
+					}
+				})
 			}
 		})
 	}

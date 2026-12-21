@@ -44,19 +44,35 @@ func Add(left, right any) (any, error) {
 func CompareNumbers(left, right any) (int, error) {
 	switch a := left.(type) {
 	case int64:
-		b, ok := right.(int64)
-		if ok {
+		switch b := right.(type) {
+		case int64:
 			return cmp.Compare(a, b), nil
+
+		case float64:
+			if a >= -exactIntegerLimit && a <= exactIntegerLimit {
+				if math.IsNaN(b) || math.IsInf(b, 0) {
+					return 0, fmt.Errorf("number must be finite")
+				}
+				return cmp.Compare(float64(a), b), nil
+			}
 		}
 
 	case float64:
-		b, ok := right.(float64)
-		if ok {
+		switch b := right.(type) {
+		case float64:
 			if math.IsNaN(a) || math.IsInf(a, 0) ||
 				math.IsNaN(b) || math.IsInf(b, 0) {
 				return 0, fmt.Errorf("number must be finite")
 			}
 			return cmp.Compare(a, b), nil
+
+		case int64:
+			if b >= -exactIntegerLimit && b <= exactIntegerLimit {
+				if math.IsNaN(a) || math.IsInf(a, 0) {
+					return 0, fmt.Errorf("number must be finite")
+				}
+				return cmp.Compare(a, float64(b)), nil
+			}
 		}
 	}
 

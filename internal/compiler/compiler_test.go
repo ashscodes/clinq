@@ -108,23 +108,51 @@ func BenchmarkEvaluateBuiltin(b *testing.B) {
 }
 
 func BenchmarkEvaluateExpression(b *testing.B) {
-	run, err := compileSource("age >= 18")
-	if err != nil {
-		b.Fatal(err)
+	cases := []struct {
+		name   string
+		source string
+		price  any
+	}{
+		{
+			"IntInt",
+			"price > 100",
+			int64(125),
+		},
+		{
+			"FloatFloat",
+			"price > 100.0",
+			float64(125.5),
+		},
+		{
+			"IntFloat",
+			"price > 100.0",
+			int64(125),
+		},
+		{
+			"FloatInt",
+			"price > 100",
+			float64(125.5),
+		},
 	}
 
-	item := core.Item{
-		"age": int64(26),
-	}
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			run, err := compileSource(tc.source)
+			if err != nil {
+				b.Fatal(err)
+			}
 
-	got, err := run(item)
-	if err != nil || got != true {
-		b.Fatalf("got %v, %v; want true", got, err)
-	}
+			item := core.Item{"price": tc.price}
+			got, err := run(item)
+			if err != nil || got != true {
+				b.Fatalf("got %v, %v; want true", got, err)
+			}
 
-	b.ReportAllocs()
-	for b.Loop() {
-		run(item)
+			b.ReportAllocs()
+			for b.Loop() {
+				run(item)
+			}
+		})
 	}
 }
 
