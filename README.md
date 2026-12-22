@@ -130,22 +130,11 @@ Field names are case-sensitive. A field containing `null` is distinct from a mis
 
 ## Performance
 
-The [expression benchmarks](internal/compiler/compiler_test.go) measure one evaluation of a precompiled expression against an in-memory record. All four numeric comparisons below ran without heap allocations.
+On an Apple M1 Pro, `where(active)` processed **2.05 million input records per second** in memory, with half the records matching. Adding `select(name)` and a limit high enough to scan all records yielded **1.16 million input records per second**. Both figures are medians of ten runs over 10,000 records and exclude compilation and I/O.
 
-| Expression | Record field | ns/op | B/op | allocs/op |
-| --- | --- | ---: | ---: | ---: |
-| `price > 100` | `price = int64(125)` | 20.12 | 0 | 0 |
-| `price > 100.0` | `price = float64(125.5)` | 20.48 | 0 | 0 |
-| `price > 100.0` | `price = int64(125)` | 21.39 | 0 | 0 |
-| `price > 100` | `price = float64(125.5)` | 21.60 | 0 | 0 |
-| `name` | `name = "BLUEBIRD"` | 17.53 | 0 | 0 |
-| `len(name)` | `name = "BLUEBIRD"` | 32.12 | 0 | 0 |
-| `contains(name, "BLUE")` | `name = "BLUEBIRD"` | 37.01 | 0 | 0 |
-| `contains(lower(name), "blue")` | `name = "BLUEBIRD"` | 90.08 | 24 | 2 |
+In a separate experiment with one million generated records and an output that retained none, sampled Go heap growth stayed below **3.5 MiB** for all three queries tested.
 
-For mixed numeric comparisons, every integer from −2⁵³ through 2⁵³ can be converted exactly to `float64`. Outside that range, the evaluator uses exact rational comparison, which can allocate.
-
-Results are medians of ten runs on an Apple M1 Pro (darwin/arm64). They exclude compilation and I/O. Timings and allocations can vary with hardware, Go version and input data. [Run the benchmarks](#benchmarks) to compare results on your machine.
+See [performance measurements and reproduction commands](docs/performance.md) for expression timings, pipeline throughput, projection costs and memory usage.
 
 ## Architecture
 
@@ -225,6 +214,8 @@ A clean formatting check prints no filenames.
 
 ### Fuzz testing
 
+The [executor fuzz test](internal/executor/reference_test.go) compares streaming execution with a synchronous reference model. It checks record order, results emitted before a failure, error locations and whether execution changes the input records.
+
 Regular tests run the seed cases. To explore additional inputs, run each fuzz target separately.
 
 ```sh
@@ -235,26 +226,7 @@ go test ./internal/compiler -run='^$' -fuzz='^FuzzCompile$' -fuzztime=30s
 go test ./internal/compiler -run='^$' -fuzz='^FuzzCompilePipeline$' -fuzztime=30s
 go test ./internal/eval -run='^$' -fuzz='^FuzzCheckedArithmetic$' -fuzztime=30s
 go test ./internal/eval -run='^$' -fuzz='^FuzzCompareMixedNumbers$' -fuzztime=30s
-```
-
-### Benchmarks
-
-To run the [performance examples](#performance), benchmark the compiled comparisons and built-in calls together.
-
-```sh
-go test ./internal/compiler -run='^$' -bench='^BenchmarkEvaluate(Expression|Builtin)$' -benchmem
-```
-
-The full suite also measures compilation, numeric comparisons, integer promotion and short-circuit evaluation.
-
-```sh
-go test ./internal/eval ./internal/compiler -run='^$' -bench=. -benchmem
-```
-
-Use `-count=10` to collect ten samples per benchmark for a before-and-after comparison.
-
-```sh
-go test ./internal/eval ./internal/compiler -run='^$' -bench=. -benchmem -count=10
+go test ./internal/executor -run='^$' -fuzz='^FuzzRun$' -fuzztime=30s
 ```
 
 ## Project structure

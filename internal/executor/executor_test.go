@@ -215,6 +215,32 @@ func (s missingNameSource) Read(ctx context.Context, emit func(core.Item) error)
 	}
 }
 
+type countingOutput struct {
+	count int
+}
+
+func (o *countingOutput) Begin(ctx context.Context, _ core.ResultKind) error {
+	return ctx.Err()
+}
+
+func (o *countingOutput) End(ctx context.Context) error {
+	return ctx.Err()
+}
+
+func (o *countingOutput) WriteItem(ctx context.Context, _ core.Item) error {
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	o.count++
+	return nil
+}
+
+func (o *countingOutput) WriteValue(_ context.Context, _ any) error {
+	return errors.New("unexpected value write")
+}
+
 type recordingOutput struct {
 	begins int
 	ends   int
@@ -297,6 +323,102 @@ type writeFailOutput struct {
 func (o *writeFailOutput) WriteItem(_ context.Context, _ core.Item) error {
 	o.writes++
 	return o.cause
+}
+
+func BenchmarkProjectionWidths(b *testing.B) {
+	const n = 10_000
+
+	items := benchmarkWidthItems(n)
+	for _, width := range []int{1, 3, 8, 9, 16, 32} {
+		query := benchmarkWidthQuery(width)
+		name := fmt.Sprintf("Fields%d", width)
+
+		b.Run(name, func(b *testing.B) {
+			b.Run("N=10000", func(b *testing.B) {
+				benchmarkPlan(b, query, items, n, true)
+			})
+		})
+	}
+}
+
+func BenchmarkRun(b *testing.B) {
+	cases := []struct {
+		name       string
+		query      string
+		wantWrites func(int) int
+		fullScan   bool
+	}{
+		{
+			name:       "Filter",
+			query:      "where(active)",
+			wantWrites: benchmarkHalfWrites,
+			fullScan:   true,
+		},
+		{
+			name:       "Project",
+			query:      "select(name)",
+			wantWrites: benchmarkAllWrites,
+			fullScan:   true,
+		},
+		{
+			name:       "ProjectWide",
+			query:      "select(id, name, active)",
+			wantWrites: benchmarkAllWrites,
+			fullScan:   true,
+		},
+		{
+			name:       "Limit",
+			query:      "take(9223372036854775807)",
+			wantWrites: benchmarkAllWrites,
+			fullScan:   true,
+		},
+		{
+			name:       "FilterProjectLimit",
+			query:      "where(active).select(name).take(9223372036854775807)",
+			wantWrites: benchmarkHalfWrites,
+			fullScan:   true,
+		},
+		{
+			name:       "FilterAll",
+			query:      "where(true)",
+			wantWrites: benchmarkAllWrites,
+			fullScan:   true,
+		},
+		{
+			name:       "FilterFilter",
+			query:      "where(true).where(true)",
+			wantWrites: benchmarkAllWrites,
+			fullScan:   true,
+		},
+		{
+			name:       "FilterFilterFilter",
+			query:      "where(true).where(true).where(true)",
+			wantWrites: benchmarkAllWrites,
+			fullScan:   true,
+		},
+		{
+			name:       "EarlyTermination",
+			query:      "where(active).take(5).select(name)",
+			wantWrites: benchmarkFiveWrites,
+		},
+		{
+			name:       "ZeroLimit",
+			query:      "take(0)",
+			wantWrites: benchmarkZeroWrites,
+		},
+	}
+
+	for _, benchmark := range cases {
+		b.Run(benchmark.name, func(b *testing.B) {
+			for _, n := range []int{100, 1_000, 10_000} {
+				b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
+					items := benchmarkItems(n)
+					want := benchmark.wantWrites(n)
+					benchmarkPlan(b, benchmark.query, items, want, benchmark.fullScan)
+				})
+			}
+		})
+	}
 }
 
 func TestRunBeginFailure(t *testing.T) {
@@ -1393,6 +1515,111 @@ func TestRunZeroLimitEndlessSource(t *testing.T) {
 	default:
 		// A future implementation may avoid starting the source.
 	}
+}
+
+func benchmarkAllWrites(n int) int {
+	return n
+}
+
+func benchmarkFiveWrites(int) int {
+	return 5
+}
+
+func benchmarkHalfWrites(n int) int {
+	return n / 2
+}
+
+func benchmarkItems(n int) sliceSource {
+	items := make(sliceSource, n)
+	for i := range items {
+		items[i] = core.Item{
+			"active": i%2 == 0,
+			"id":     int64(i),
+			"name":   fmt.Sprintf("name-%d", i),
+		}
+	}
+	return items
+}
+
+func benchmarkPlan(
+	b *testing.B,
+	query string,
+	items sliceSource,
+	want int,
+	fullScan bool) {
+	b.Helper()
+
+	plan := compilePlan(b, query)
+	ctx := b.Context()
+	b.ReportAllocs()
+
+	for b.Loop() {
+		out := &countingOutput{}
+		err := Run(ctx, plan, items, out)
+		if err != nil {
+			b.Fatal(err)
+		}
+
+		if out.count != want {
+			b.Fatalf("got %d writes, want %d", out.count, want)
+		}
+	}
+
+	if fullScan {
+		records := float64(b.N) * float64(len(items))
+		b.ReportMetric(records/b.Elapsed().Seconds(), "records/s")
+	}
+}
+
+func benchmarkWidthFields() []string {
+	fields := []string{
+		"id", "name", "active", "age", "city", "department", "score", "tag", "status",
+	}
+
+	for i := 10; i <= 32; i++ {
+		fields = append(fields, fmt.Sprintf("field%d", i))
+	}
+	return fields
+}
+
+func benchmarkWidthItems(n int) sliceSource {
+	fields := benchmarkWidthFields()
+	items := make(sliceSource, n)
+
+	for i := range items {
+		item := make(core.Item, len(fields))
+		for _, field := range fields {
+			switch field {
+			case "id":
+				item[field] = int64(i)
+			case "name":
+				item[field] = "person"
+			case "active":
+				item[field] = i%2 == 0
+			case "age":
+				item[field] = int64(20 + i%50)
+			case "score":
+				item[field] = float64(i) / 10
+			default:
+				item[field] = "value"
+			}
+		}
+		items[i] = item
+	}
+	return items
+}
+
+func benchmarkWidthQuery(width int) string {
+	if width == 1 {
+		return "select(name)"
+	}
+
+	fields := benchmarkWidthFields()
+	return "select(" + strings.Join(fields[:width], ", ") + ")"
+}
+
+func benchmarkZeroWrites(int) int {
+	return 0
 }
 
 func compilePlan(t testing.TB, query string) *core.Plan {

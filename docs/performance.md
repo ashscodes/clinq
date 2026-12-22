@@ -1,0 +1,148 @@
+# Performance
+
+These measurements cover in-memory execution on an Apple M1 Pro (darwin/arm64). The pipeline benchmarks used Go 1.27.5 with eight logical processors available to Go. The timings exclude query compilation, JSON processing and external I/O. Hardware, Go version, record shape and filter selectivity all affect the results.
+
+- [Pipeline throughput](#pipeline-throughput) measures a complete run of a compiled query.
+- [Projection width](#projection-width) isolates the cost of selecting more fields.
+- [Streaming memory](#streaming-memory) tracks heap growth and process memory as input grows.
+- [Expression evaluation](#expression-evaluation) measures one compiled expression against one record.
+- [Reproduce the measurements](#reproduce-the-measurements) gives commands to run from the module root.
+
+## Pipeline throughput
+
+[BenchmarkRun](../internal/executor/executor_test.go) uses a fixed set of records with an integer ID, a name and an `active` flag that alternates between true and false. Each iteration starts the workers, runs the query, checks the output count and waits for the workers to exit. The output counts records without retaining them.
+
+The table shows medians of ten runs with 10,000 input records per operation. Throughput counts **input records**. The two queries using `where(active)` emit 5,000 records each. The other queries emit all 10,000.
+
+| Query | Input records/s | ns/input record | Heap allocations/run |
+| --- | ---: | ---: | ---: |
+| `where(active)` | 2,050,677 | 488 | 26 |
+| `select(name)` | 1,139,237 | 878 | 20,027 |
+| `select(id, name, active)` | 1,109,121 | 902 | 20,027 |
+| `take(9223372036854775807)` | 1,499,397 | 667 | 26 |
+| `where(active).select(name).take(9223372036854775807)` | 1,162,296 | 860 | 10,043 |
+| `where(true)` | 1,493,051 | 670 | 26 |
+| `where(true).where(true)` | 980,583 | 1,020 | 34 |
+| `where(true).where(true).where(true)` | 792,381 | 1,262 | 42 |
+
+The large limit forces a full scan. The last three queries pass every record through each stage. Adding a second filter cost about 350 ns per input record and a third added another 242 ns. Those differences include predicate evaluation, scheduling and channel communication.
+
+### Early termination
+
+When a query stops early, the available input size overstates the work performed. These medians report elapsed time per complete query across ten runs at each size.
+
+| Query | 100 available | 1,000 available | 10,000 available | Heap allocations/run |
+| --- | ---: | ---: | ---: | ---: |
+| `where(active).take(5).select(name)` | 16.67 µs | 16.76 µs | 17.65 µs | 54 |
+| `take(0)` | 2.05 µs | 2.08 µs | 2.23 µs | 25 |
+
+The first query stops after five matches. Upstream workers may have started processing additional records by the time the stop reaches them. The zero limit consumes no records, although the executor still starts the source.
+
+## Projection width
+
+[BenchmarkProjectionWidths](../internal/executor/executor_test.go) uses the same 10,000 input records with 32 fields for every case. The input differs from the three-field fixture above. Only the selected fields vary within this experiment.
+
+| Selected fields | Records/s | ns/record | Bytes allocated/record | Allocations/record |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,100,835 | 908 | 336 | 2 |
+| 3 | 996,467 | 1,004 | 336 | 2 |
+| 8 | 847,882 | 1,179 | 336 | 2 |
+| 9 | 767,847 | 1,302 | 664 | 4 |
+| 16 | 620,537 | 1,612 | 1,240 | 4 |
+| 32 | 437,500 | 2,286 | 2,392 | 4 |
+
+Values are rounded medians of ten samples per width. The step from eight to nine fields nearly doubled allocated bytes per record and increased elapsed time by about 10%. The exact boundary can change with the Go runtime.
+
+The [projection worker](../internal/executor/stage.go) creates a fresh map with capacity for the selected fields. Allocation profiles for eight fields attributed allocations to map creation and insertion. At nine and 32 fields the sampled projection allocations were attributed to map creation. A fresh map lets an [output](../internal/core/io.go) retain an earlier result safely while the next record is processed.
+
+## Streaming memory
+
+[TestGeneratedMemoryRun](../internal/executor/memory_test.go) creates one fresh record at a time and counts outputs without storing them. Each combination of query and input size ran once in a separate process. The test samples Go's `HeapAlloc` every 1,000 input records, at source completion and after execution. Growth is the largest observed sample minus the baseline taken inside `Source.Read`.
+
+| Query | 10,000 inputs | 100,000 inputs | 1,000,000 inputs |
+| --- | ---: | ---: | ---: |
+| `where(true)` | 3.29 MiB | 3.32 MiB | 3.39 MiB |
+| `select(name)` | 3.25 MiB | 3.38 MiB | 3.41 MiB |
+| `where(active).select(id, name)` | 2.93 MiB | 3.33 MiB | 3.41 MiB |
+
+At one million input records, projecting every record allocated about 320 MiB more over the run than filtering alone. Projecting half the records added about 160 MiB. Both are consistent with roughly 336 bytes per projected record.
+
+| Query | Output records | Cumulative bytes allocated | Maximum resident set size |
+| --- | ---: | ---: | ---: |
+| `where(true)` | 1,000,000 | 328.11 MiB | 12.92 MiB |
+| `select(name)` | 1,000,000 | 648.55 MiB | 12.94 MiB |
+| `where(active).select(id, name)` | 500,000 | 488.31 MiB | 13.09 MiB |
+
+Cumulative allocation includes the generated input maps and memory later reclaimed by the garbage collector. `HeapAlloc` can include unreachable objects awaiting collection, and sampling can miss short peaks. Maximum resident set size (RSS) covers the whole test process. These observations describe the tested workloads and provide no fixed memory guarantee.
+
+## Expression evaluation
+
+The [expression benchmarks](../internal/compiler/compiler_test.go) measure one evaluation of a precompiled expression against an in-memory record. All four numeric comparisons below ran without heap allocations.
+
+| Expression | Record field | ns/op | B/op | allocs/op |
+| --- | --- | ---: | ---: | ---: |
+| `price > 100` | `price = int64(125)` | 20.12 | 0 | 0 |
+| `price > 100.0` | `price = float64(125.5)` | 20.48 | 0 | 0 |
+| `price > 100.0` | `price = int64(125)` | 21.39 | 0 | 0 |
+| `price > 100` | `price = float64(125.5)` | 21.60 | 0 | 0 |
+| `name` | `name = "BLUEBIRD"` | 17.53 | 0 | 0 |
+| `len(name)` | `name = "BLUEBIRD"` | 32.12 | 0 | 0 |
+| `contains(name, "BLUE")` | `name = "BLUEBIRD"` | 37.01 | 0 | 0 |
+| `contains(lower(name), "blue")` | `name = "BLUEBIRD"` | 90.08 | 24 | 2 |
+
+For mixed numeric comparisons, every integer from −2⁵³ through 2⁵³ can be converted exactly to `float64`. Outside that range, the evaluator uses exact rational comparison, which can allocate.
+
+Results are medians of ten runs on an Apple M1 Pro (darwin/arm64). They exclude compilation and I/O. Timings and allocations can vary with hardware, Go version and input data.
+
+## Reproduce the measurements
+
+Run the commands from the repository root. Record `go version`, `go env GOOS GOARCH`, the revision and any changes to the fixtures. Keep race detection separate from performance measurements.
+
+### Benchmarks
+
+```sh
+go test ./internal/executor -run='^$' -bench='^BenchmarkRun$' -benchmem -count=10
+go test ./internal/executor -run='^$' -bench='^BenchmarkProjectionWidths$' -benchmem -benchtime=250ms -count=10
+go test ./internal/compiler -run='^$' -bench='^BenchmarkEvaluate(Expression|Builtin)$' -benchmem -count=10
+```
+
+The executor benchmarks report `ns/op`, `B/op` and `allocs/op` for one complete execution. For full scans, divide these figures by the input count to get per-record costs. The expression benchmarks report one evaluation per operation. Compare matching cases using medians or `benchstat`.
+
+To include compilation, numeric comparisons, integer promotion and short-circuit evaluation, run the full benchmark suite.
+
+```sh
+go test -p=1 ./internal/eval ./internal/compiler ./internal/executor -run='^$' -bench=. -benchmem
+```
+
+### Allocation profiles
+
+Profile a single projection width at a time. Replace `Fields8` with `Fields9` or `Fields32` to compare allocation sites. The profile can include fixture setup outside the timed loop.
+
+```sh
+profiles=$(mktemp -d)
+go test -o "$profiles/executor.test" ./internal/executor -run='^$' \
+  -bench='^BenchmarkProjectionWidths$/^Fields8$/^N=10000$' -benchtime=3s \
+  -memprofile="$profiles/width.mem"
+go tool pprof -alloc_objects -list=startProject "$profiles/executor.test" "$profiles/width.mem"
+go tool pprof -alloc_space -list=startProject "$profiles/executor.test" "$profiles/width.mem"
+printf '%s\n' "$profiles"
+```
+
+### Generated input
+
+The memory test is opt-in. Build once and run a fresh process for each combination. On macOS, `/usr/bin/time -l` reports maximum RSS in bytes. Omit that wrapper on other platforms to collect the Go heap measurements alone.
+
+```sh
+memory_dir=$(mktemp -d)
+go test -c -o "$memory_dir/executor.test" ./internal/executor
+for query_case in stream project filter-project; do
+  for records in 10000 100000 1000000; do
+    CLINQ_MEMORY_CASE="$query_case" CLINQ_MEMORY_RECORDS="$records" \
+      /usr/bin/time -l "$memory_dir/executor.test" \
+      -test.run='^TestGeneratedMemoryRun$' -test.v
+  done
+done
+printf '%s\n' "$memory_dir"
+```
+
+Divide `peak_growth` and `total_allocated` by 1,048,576 to convert bytes to MiB. The test checks the expected record count for each query.
