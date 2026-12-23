@@ -2,16 +2,35 @@
 
 A customer in Manchester reports that checkout stopped working shortly after 14:00 UTC. Which requests failed, where did they go, and how long did customers wait?
 
-[requests.json](requests.json) contains **100,000 synthetic HTTP requests** in chronological order, covering ten hours on 15 January 2026. The file is a single JSON array of about 21 MB. Each object occupies one line so you can inspect individual records in an editor. All data is fictional.
+Generate **100,000 synthetic HTTP requests** in chronological order, covering ten hours on 15 January 2026. The resulting `sample/requests.json` is a single JSON array of about 21 MB, with one object per line.
 
 ## Get started
 
-Run the commands from the **repository root** in a POSIX shell with Go 1.26 or later.
+From the **repository root**, run the [Go generator](generate.go) with Go 1.26 or later. The same command works in Bash and PowerShell.
+
+```sh
+go run ./sample
+```
+
+You can also use `make sample`. Both commands replace the Git-ignored `sample/requests.json` using a fixed seed. The results below use the default 100,000 records.
+
+For a larger log, run `go run ./sample -count 1000000` or `make sample COUNT=1000000`. Each request is 360 ms after the previous one, so increasing the count extends the timeline. Run the default command again to restore the walkthrough data.
+
+### Bash
 
 ```sh
 go build -o ./dist/clinq ./cmd/clinq
 ./dist/clinq 'take(1)' < sample/requests.json
 ```
+
+### PowerShell
+
+```powershell
+go build -o ./dist/clinq.exe ./cmd/clinq
+Get-Content -Raw ./sample/requests.json | ./dist/clinq.exe 'take(1)'
+```
+
+The remaining examples use Bash. In PowerShell, pipe the file into the executable as above and replace `take(1)` with the query you want to try.
 
 The first record looks like this, formatted for readability.
 
@@ -22,10 +41,10 @@ The first record looks like this, formatted for readability.
   "region": "eu-west",
   "service": "catalog",
   "method": "GET",
-  "path": "/api/categories",
+  "path": "/api/products",
   "status": 200,
-  "durationMs": 59,
-  "client": {"country": "DE", "city": "Berlin"},
+  "durationMs": 125,
+  "client": {"country": "GB", "city": "London"},
   "error": null
 }
 ```
@@ -43,7 +62,7 @@ The first record looks like this, formatted for readability.
 The first match identifies a payment failure in `eu-west`. With `take(1)` after the filter, the CLI can stop as soon as it finds a match.
 
 ```json
-{"error":"payment_unavailable","id":50865,"region":"eu-west","status":503,"time":"2026-01-15T14:05:11.040Z"}
+{"error":"payment_unavailable","id":50866,"region":"eu-west","status":503,"time":"2026-01-15T14:05:11.400Z"}
 ```
 
 ## Check the Manchester report
@@ -54,7 +73,7 @@ The first match identifies a payment failure in `eu-west`. With `take(1)` after 
   < sample/requests.json
 ```
 
-Expect **9 matches**, starting with request `51020`. Projecting `client.city` gives the output field `city`. Remove the city condition to see all 77 requests that returned 503.
+Expect **19 matches**, starting with request `51017`. Projecting `client.city` gives the output field `city`. Remove the city condition to see all 110 requests that returned 503.
 
 ## Find failed requests that took at least two seconds
 
@@ -65,7 +84,7 @@ The first command streams the failed requests to the second as JSON Lines. The s
   ./dist/clinq --output jsonl 'where(durationMs >= 2 * 1000).select(id, client.city, durationMs)'
 ```
 
-Expect **43 matches**. The first is request `50874` from Berlin, which took 2,123 ms.
+Expect **61 matches**. The first is request `50876` from Leeds, which took 2,583 ms.
 
 ## Check for slow successes across the full log
 
@@ -77,4 +96,4 @@ Even a successful response can leave someone waiting. Count responses with a 2xx
   < sample/requests.json | wc -l
 ```
 
-Expect **343**. This query scans all 100,000 records. The shell's `wc -l` counts the matches because JSONL writes one line per result.
+Expect **390**. This query scans all 100,000 records. The shell's `wc -l` counts the matches because JSONL writes one line per result.

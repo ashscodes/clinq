@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := check
 
-.PHONY: check fmt test test-verbose race vet build build-cli fuzz bench test-extended
+.PHONY: check fmt test test-verbose race vet build build-cli sample fuzz bench test-extended
 
 GO ?= go
 GOOS ?= $(shell $(GO) env GOOS)
@@ -10,6 +10,7 @@ FUZZ_PACKAGE ?= ./internal/executor
 FUZZ_TARGET ?= FuzzRun
 FUZZTIME ?= 30s
 BENCHTIME ?= 1s
+COUNT ?= 100000
 
 EXEEXT :=
 ifeq ($(GOOS),windows)
@@ -19,6 +20,9 @@ endif
 BINARY ?= $(DIST)/clinq-$(GOOS)-$(GOARCH)$(EXEEXT)
 
 check: test vet build
+
+sample:
+	$(GO) run ./sample -count "$(COUNT)"
 
 fmt:
 	$(GO) fmt ./...

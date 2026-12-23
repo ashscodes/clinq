@@ -28,7 +28,7 @@ printf '%s\n' '{"name":"Alice","age":32}' '{"name":"Bob","age":16}' |
 {"name":"Alice"}
 ```
 
-Try a larger dataset in [Investigate a checkout incident](sample/README.md). Use `clinq` to find the first checkout 503, filter by city and isolate slow requests among 100,000 synthetic HTTP records.
+Run `go run ./sample` or `make sample` to generate 100,000 synthetic HTTP requests in `sample/requests.json`. Follow [Investigate a checkout incident](sample/README.md) to find the 19 requests from Manchester that returned HTTP 503. For a larger dataset, use `go run ./sample -count 1000000`.
 
 ## Example query
 
@@ -266,6 +266,7 @@ If you have Make installed, the [Makefile](Makefile) provides shortcuts for comm
 | --- | --- |
 | `make` | Run tests, vet and build |
 | `make build-cli` | Build the CLI in `dist/` with the OS and architecture in the filename |
+| `make sample` | Generate the sample log. Override the default size with `make sample COUNT=1000000` |
 | `make test` | Run all tests |
 | `make race` | Run tests with race detection |
 | `make fuzz` | Run the executor's `FuzzRun` target for 30 seconds |
