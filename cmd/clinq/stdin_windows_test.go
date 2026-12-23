@@ -35,7 +35,7 @@ func TestInterruptibleStdinCloseInterruptsBlockedRead(t *testing.T) {
 
 	defer reader.Close()
 
-	var stdin *interruptibleStdin
+	var stdin *interruptibleStream
 
 	defer func() {
 		_ = writer.Close()
@@ -49,7 +49,7 @@ func TestInterruptibleStdinCloseInterruptsBlockedRead(t *testing.T) {
 		t.Fatalf("duplicating pipe reader: %v", err)
 	}
 
-	stdin = &interruptibleStdin{File: file}
+	stdin = &interruptibleStream{File: file}
 
 	readStarted := make(chan struct{})
 	readDone := make(chan error, 1)
@@ -127,7 +127,7 @@ func TestInterruptibleStdinCloseKeepsOriginalPipeOpen(t *testing.T) {
 		t.Fatalf("duplicating pipe reader: %v", err)
 	}
 
-	stdin := &interruptibleStdin{File: file}
+	stdin := &interruptibleStream{File: file}
 
 	err = stdin.Close()
 	if err != nil {
