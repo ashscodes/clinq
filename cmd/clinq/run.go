@@ -159,7 +159,8 @@ func runWithStreamFactories(
 	// writes without closing output when input finishes early.
 	if closeOnCancel {
 		output = interruptibleOutput{
-			output: output,
+			commandErr: ctx.Err,
+			output:     output,
 		}
 		stopOutputCancellation = watchOutputCancellation(ctx, outputCloser)
 		defer stopOutputCancellation()

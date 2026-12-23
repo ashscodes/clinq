@@ -178,6 +178,68 @@ func TestInterruptibleOutputClosesBlockedWriterOnCancel(t *testing.T) {
 	}
 }
 
+func TestInterruptibleOutputPreservesCommandCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	// Simulate a command cancellation that has not yet reached the execution
+	// context.
+	executionCtx := context.WithoutCancel(ctx)
+
+	writerErr := errors.New("underlying write failure")
+	writer := &blockingWriter{
+		entered:  make(chan struct{}),
+		closed:   make(chan struct{}),
+		writeErr: errors.Join(os.ErrClosed, writerErr),
+	}
+
+	output := interruptibleOutput{
+		commandErr: ctx.Err,
+		output:     blockingOutput{writer: writer},
+	}
+
+	stop := watchOutputCancellation(ctx, writer)
+
+	defer stop()
+	defer writer.Close()
+
+	done := make(chan error, 1)
+
+	go func() {
+		done <- output.WriteItem(executionCtx, core.Item{})
+	}()
+
+	select {
+	case <-writer.entered:
+	case <-time.After(time.Second):
+		t.Fatal("output did not enter the blocked write")
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if executionCtx.Err() != nil {
+			t.Fatal("execution context should still be active")
+		}
+
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got error %v, want command cancellation", err)
+		}
+
+		if !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("got error %v, want closed writer error", err)
+		}
+
+		if !errors.Is(err, writerErr) {
+			t.Fatalf("got error %v, want underlying writer error", err)
+		}
+
+	case <-time.After(time.Second):
+		t.Fatal("output did not return after command cancellation")
+	}
+}
+
 func TestInterruptibleOutputPreservesJoinedWriterErrorOnCancel(t *testing.T) {
 	writerErr := errors.New("underlying write failure")
 	writer := &blockingWriter{
