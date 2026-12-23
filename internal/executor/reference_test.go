@@ -38,6 +38,11 @@ var fuzzStages = []string{
 	"take(2)",
 	"take(32)",
 	"take(9223372036854775807)",
+	"skip(0)",
+	"skip(1)",
+	"skip(2)",
+	"skip(32)",
+	"skip(9223372036854775807)",
 }
 
 type referenceFailure struct {
@@ -116,6 +121,13 @@ func (r *referenceRunner) next(i int) (core.Item, bool, error) {
 			}
 			return item, true, nil
 
+		case core.Offset:
+			if r.remaining[i] > 0 {
+				r.remaining[i]--
+				continue
+			}
+			return item, true, nil
+
 		case core.Project:
 			projected := make(core.Item, len(step.Projection))
 			for _, field := range step.Projection {
@@ -161,6 +173,9 @@ func FuzzRun(f *testing.F) {
 	f.Add([]byte{0, 1, 3}, []byte{11})
 	f.Add([]byte{0, 1, 3}, []byte{12})
 	f.Add([]byte{0, 1, 3}, []byte{3, 3, 3})
+	f.Add([]byte{0, 1, 3}, []byte{14, 9})          // skip(1).take(1)
+	f.Add([]byte{0, 1, 3}, []byte{9, 14})          // take(1).skip(1)
+	f.Add([]byte{0, fuzzMissingID}, []byte{14, 2}) // skip(1).where(id >= 2)
 
 	f.Fuzz(func(t *testing.T, rows, stages []byte) {
 		if len(rows) > 32 {
@@ -489,6 +504,9 @@ func referenceStageName(kind core.StepKind) string {
 	case core.Filter:
 		return "where"
 
+	case core.Offset:
+		return "skip"
+
 	case core.Project:
 		return "select"
 
@@ -510,7 +528,7 @@ func runReference(plan *core.Plan, items []core.Item) referenceResult {
 	}
 
 	for i, step := range steps {
-		if step.Kind == core.Limit {
+		if step.Kind == core.Limit || step.Kind == core.Offset {
 			runner.remaining[i] = step.Limit
 		}
 	}

@@ -22,6 +22,7 @@ func FuzzCompilePipeline(f *testing.F) {
 		"take(9223372036854775808)",
 		"count()",
 		"where(",
+		"skip((2)).take(1)",
 	}
 
 	for _, seed := range seeds {
@@ -141,20 +142,25 @@ func FuzzCompilePipeline(f *testing.F) {
 						}
 					}
 
-				case "take":
-					if len(stage.Args) != 1 || step.Kind != core.Limit {
-						t.Fatalf("invalid limit step: %+v", step)
+				case "skip", "take":
+					wantKind := core.Limit
+					if stage.Name.Lexeme == "skip" {
+						wantKind = core.Offset
+					}
+
+					if len(stage.Args) != 1 || step.Kind != wantKind {
+						t.Fatalf("invalid count step: %+v", step)
 					}
 
 					literal, ok := ungroup(stage.Args[0]).(*ast.Literal)
 					if !ok || literal.Kind != token.Number ||
 						literal.Raw == "" || strings.Trim(literal.Raw, "0123456789") != "" {
-						t.Fatalf("invalid limit argument: %#v", stage.Args[0])
+						t.Fatalf("invalid count argument: %#v", stage.Args[0])
 					}
 
 					count, err := strconv.ParseInt(literal.Raw, 10, 64)
 					if err != nil || step.Limit != count {
-						t.Fatalf("invalid limit: got %d, parsed %d, error %v",
+						t.Fatalf("invalid count: got %d, parsed %d, error %v",
 							step.Limit, count, err)
 					}
 
@@ -788,6 +794,103 @@ func TestCompilePipelineSelectErrors(t *testing.T) {
 	}
 }
 
+func TestCompilePipelineSkip(t *testing.T) {
+	tests := []struct {
+		source string
+		want   int64
+	}{
+		{"skip(0)", 0},
+		{"skip((2))", 2},
+		{"skip(9223372036854775807)", 9223372036854775807},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.source, func(t *testing.T) {
+			tree := parsePipeline(t, tt.source)
+			plan, err := CompilePipeline(tree)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			steps := plan.Steps()
+			if len(steps) != 1 || steps[0].Kind != core.Offset {
+				t.Fatalf("unexpected steps: %+v", steps)
+			}
+
+			if steps[0].Limit != tt.want || steps[0].Span != tree.Stages[0].Range {
+				t.Fatalf("unexpected offset step: %+v", steps[0])
+			}
+		})
+	}
+}
+
+func TestCompilePipelineSkipErrors(t *testing.T) {
+	tests := []struct {
+		source    string
+		stageSpan bool
+		wantRange bool
+	}{
+		{
+			source:    "skip()",
+			stageSpan: true,
+		},
+		{
+			source:    "skip(1, 2)",
+			stageSpan: true,
+		},
+		{source: "skip(2e0)"},
+		{source: "skip(-1)"},
+		{source: "skip(age)"},
+		{source: "skip(1 + 1)"},
+		{source: "where(true).skip(1.0)"},
+		{source: "skip((2.0))"},
+		{
+			source:    "skip((9223372036854775808))",
+			wantRange: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.source, func(t *testing.T) {
+			tree := parsePipeline(t, tt.source)
+			plan, err := CompilePipeline(tree)
+
+			if plan != nil {
+				t.Fatal("expected no plan on error")
+			}
+
+			var compileErr *Error
+			if !errors.As(err, &compileErr) {
+				t.Fatalf("got error %v, want *Error", err)
+			}
+
+			index := len(tree.Stages) - 1
+			stage := tree.Stages[index]
+
+			if compileErr.Stage != "skip" || compileErr.StageIndex != index+1 {
+				t.Fatalf("unexpected stage context: %+v", compileErr)
+			}
+
+			if !strings.Contains(compileErr.Cause.Error(), "skip") {
+				t.Fatalf("error does not identify skip: %v", compileErr.Cause)
+			}
+
+			wantSpan := stage.Name.Span
+			if !tt.stageSpan {
+				wantSpan = unwrapGroups(stage.Args[0]).Span()
+			}
+
+			if compileErr.Span != wantSpan {
+				t.Fatalf("got span %+v, want %+v", compileErr.Span, wantSpan)
+			}
+
+			if errors.Is(err, strconv.ErrRange) != tt.wantRange {
+				t.Fatalf("got error %v; want range error: %t", err, tt.wantRange)
+			}
+		})
+	}
+}
+
 func TestCompilePipelineTake(t *testing.T) {
 	tests := []struct {
 		source string
@@ -893,11 +996,6 @@ func TestCompilePipelineUnsupportedStages(t *testing.T) {
 			source:    "count()",
 			wantError: "unsupported stage",
 			stage:     0,
-		},
-		{
-			source:    "where(active).skip(1)",
-			wantError: "unsupported stage",
-			stage:     1,
 		},
 		{
 			source:    "orderBy(age)",

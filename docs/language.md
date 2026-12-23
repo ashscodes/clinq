@@ -14,16 +14,21 @@ This query finds the first two adults and returns their names and ages. [Try it 
 | --- | --- | --- |
 | `where(age >= 18)` | Keeps matching records | One expression that returns true or false |
 | `select(name, age)` | Keeps the fields you choose | One or more field paths with unique output names |
+| `skip(2)` | Skips the first two records and passes on the rest in order | One non-negative whole number that fits in an `int64` |
 | `take(2)` | Stops after two records | One non-negative whole number that fits in an `int64` |
 
 Order matters. Suppose Alice is 32, Bob is 16 and Charlie is 24, in that order.
 
 - `where(age >= 18).take(2)` returns Alice and Charlie.
 - `take(2).where(age >= 18)` checks only Alice and Bob, so it returns Alice.
+- `where(age >= 18).skip(1).take(1)` skips the first adult, Alice, and returns Charlie.
+- `skip(1).take(1)` skips Alice and returns Bob.
 
 After `select(name)`, later stages can only see `name`. For nested fields, `select(address.city)` returns a field called `city`. Selecting both `home.city` and `work.city` fails because both would have the same name.
 
-Write the limit as digits, such as `take(2)`. Decimal numbers, exponents, field names and calculations such as `take(1 + 1)` are rejected. `take(0)` returns no records.
+For both `skip` and `take`, write the count as digits. Decimal numbers, exponents, field names and calculations such as `skip(1 + 1)` are rejected.
+
+`skip(0)` passes every record through, while `take(0)` returns no records. If you skip more records than are available, the result is empty.
 
 ## Expressions
 

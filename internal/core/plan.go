@@ -26,6 +26,9 @@ const (
 
 	// Limit forwards up to a specified number of records.
 	Limit
+
+	// Offset skips a specified number of records before forwarding the rest.
+	Offset
 )
 
 // Plan represents a compiled query as an ordered sequence of steps. A plan can
@@ -55,7 +58,7 @@ type Projection struct {
 // Step represents a single compiled operation in a query. Its kind determines
 // which fields are used during execution.
 type Step struct {
-	Limit      int64        // Maximum number of records to forward.
+	Limit      int64        // Number of records to forward or skip.
 	Kind       StepKind     // Operation performed by this step.
 	Predicate  EvalFunc     // Expression used to decide whether to keep a record.
 	Projection []Projection // Fields included in each projected record.

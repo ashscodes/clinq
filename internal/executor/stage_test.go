@@ -14,6 +14,49 @@ import (
 	"github.com/ashscodes/clinq/internal/token"
 )
 
+type skipGatedSource struct {
+	release <-chan struct{}
+	exited  chan struct{}
+}
+
+func (s skipGatedSource) Read(ctx context.Context, emit func(core.Item) error) error {
+	defer close(s.exited)
+
+	for _, id := range []int64{1, 2} {
+		err := emit(core.Item{"id": id})
+		if err != nil {
+			return err
+		}
+	}
+
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	return emit(core.Item{"id": int64(3)})
+}
+
+type skipNotifyingOutput struct {
+	recordingOutput
+	written chan core.Item
+}
+
+func (o *skipNotifyingOutput) WriteItem(ctx context.Context, item core.Item) error {
+	err := o.recordingOutput.WriteItem(ctx, item)
+	if err != nil {
+		return err
+	}
+
+	select {
+	case o.written <- item:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func TestFilterStream(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 
@@ -41,7 +84,9 @@ func TestFilterStream(t *testing.T) {
 			return item["active"], nil
 		},
 	}
+
 	output := startFilter(ctx, &workers, input, step, 1)
+
 	defer func() {
 		cancel()
 		output.stop()
@@ -545,5 +590,166 @@ func TestProjectStreamError(t *testing.T) {
 
 	if !reflect.DeepEqual(calls, []string{"name", "city"}) {
 		t.Fatalf("unexpected evaluation order: %v", calls)
+	}
+}
+
+func TestSkip(t *testing.T) {
+	records := sliceSource{
+		{"id": int64(1)},
+		{"id": int64(2)},
+		{"id": int64(3)},
+	}
+
+	tests := []struct {
+		query string
+		want  []core.Item
+	}{
+		{
+			query: "skip(0)",
+			want: []core.Item{
+				{"id": int64(1)},
+				{"id": int64(2)},
+				{"id": int64(3)},
+			},
+		},
+		{
+			query: "skip(1).take(1)",
+			want: []core.Item{
+				{"id": int64(2)},
+			},
+		},
+		{
+			query: "take(1).skip(1)",
+		},
+		{
+			query: "where(id > 1).skip(1)",
+			want: []core.Item{
+				{"id": int64(3)},
+			},
+		},
+		{
+			query: "skip(9223372036854775807)",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			plan := compilePlan(t, tt.query)
+			out := &recordingOutput{}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			err := Run(ctx, plan, records, out)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if !reflect.DeepEqual(out.items, tt.want) {
+				t.Fatalf("got %#v, want %#v", out.items, tt.want)
+			}
+
+			if out.kind != core.Records || out.begins != 1 || out.ends != 1 {
+				t.Fatalf("unexpected output lifecycle: %+v", out)
+			}
+		})
+	}
+}
+
+func TestSkipPreservesFailureWhileSkipping(t *testing.T) {
+	cause := errors.New("source failed while skipping")
+	source := afterItemFailureSource{
+		cause:  cause,
+		exited: make(chan struct{}),
+	}
+
+	out := &recordingOutput{}
+	plan := compilePlan(t, "skip(2)")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	err := Run(ctx, plan, source, out)
+	if !errors.Is(err, cause) {
+		t.Fatalf("got error %v, want source failure %v", err, cause)
+	}
+
+	if len(out.items) != 0 || out.begins != 1 || out.ends != 0 {
+		t.Fatalf("unexpected output lifecycle: %+v", out)
+	}
+
+	select {
+	case <-source.exited:
+	default:
+		t.Fatal("source has not exited after Run")
+	}
+}
+
+func TestSkipStreamsBeforeSourceCloses(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	release := make(chan struct{})
+	source := skipGatedSource{
+		release: release,
+		exited:  make(chan struct{}),
+	}
+	out := &skipNotifyingOutput{
+		written: make(chan core.Item, 2),
+	}
+
+	plan := compilePlan(t, "skip(1)")
+	done := make(chan error, 1)
+
+	go func() {
+		done <- Run(ctx, plan, source, out)
+	}()
+
+	select {
+	case item := <-out.written:
+		want := core.Item{"id": int64(2)}
+		if !reflect.DeepEqual(item, want) {
+			t.Fatalf("got first output %#v, want %#v", item, want)
+		}
+
+	case <-ctx.Done():
+		t.Fatalf("waiting for first output: %v", ctx.Err())
+	}
+
+	select {
+	case <-source.exited:
+		t.Fatal("source exited before it was released")
+	default:
+	}
+
+	close(release)
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+
+	case <-ctx.Done():
+		t.Fatalf("waiting for Run: %v", ctx.Err())
+	}
+
+	want := []core.Item{
+		{"id": int64(2)},
+		{"id": int64(3)},
+	}
+
+	if !reflect.DeepEqual(out.items, want) {
+		t.Fatalf("got %#v, want %#v", out.items, want)
+	}
+
+	if out.begins != 1 || out.ends != 1 {
+		t.Fatalf("unexpected output lifecycle: %+v", out)
+	}
+
+	select {
+	case <-source.exited:
+	default:
+		t.Fatal("source has not exited after Run")
 	}
 }

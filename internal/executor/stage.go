@@ -114,6 +114,46 @@ func startLimit(
 		})
 }
 
+// startOffset skips the requested number of records, then forwards the rest
+// unchanged and in their original order.
+func startOffset(
+	ctx context.Context,
+	workers *sync.WaitGroup,
+	input stream,
+	step core.Step) stream {
+	return startWorker(ctx,
+		workers,
+		input.stop,
+		func(workerCtx context.Context, emit func(core.Item) error) error {
+			remaining := step.Limit
+
+			for {
+				result, open, err := receive(workerCtx, input.events)
+				if err != nil {
+					return err
+				}
+
+				if !open {
+					return nil
+				}
+
+				if result.err != nil {
+					return result.err
+				}
+
+				if remaining > 0 {
+					remaining--
+					continue
+				}
+
+				err = emit(result.item)
+				if err != nil {
+					return err
+				}
+			}
+		})
+}
+
 // startProject starts a worker that creates a new record containing the
 // selected fields for each incoming record.
 //

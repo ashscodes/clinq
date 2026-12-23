@@ -1239,6 +1239,15 @@ func TestRunRejectsInvalidPlans(t *testing.T) {
 				},
 			}),
 		},
+		{
+			name: "negative offset",
+			plan: core.NewPlan([]core.Step{
+				{
+					Kind:  core.Offset,
+					Limit: -1,
+				},
+			}),
+		},
 	}
 
 	for _, tt := range tests {

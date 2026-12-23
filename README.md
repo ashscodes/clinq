@@ -4,7 +4,7 @@
 
 A LINQ-inspired streaming query engine for JSON and JSON Lines, written in Go.
 
-Filter records with `where`, choose fields with `select` and stop early with `take`. You can pipe data into the CLI or use the Go package with your own data sources.
+Filter records with `where`, choose fields with `select` and combine `skip` and `take` to return a slice of the results. You can pipe data into the CLI or use the Go package with your own data sources.
 
 ## Quick start
 
@@ -60,7 +60,7 @@ The [Go API tests](clinq_test.go) show how to supply records and collect results
 
 ## Project status
 
-The CLI and Go package support `where`, `select` and `take`. Next up are `skip`, sorting and operations such as `count`, `first` and `maxBy`. The project uses only the Go standard library.
+The CLI and Go package support [`where`, `select`, `skip` and `take`](docs/language.md#stages). Next up are sorting and operations such as `count`, `first` and `maxBy`. The project uses only the Go standard library.
 
 In an [in-memory benchmark](docs/performance.md#pipeline-throughput) on an Apple M1 Pro, `where(active)` processed 2.05 million records per second. This measures filtering alone, excluding compilation and JSON input and output.
 

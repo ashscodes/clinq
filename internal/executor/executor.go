@@ -74,6 +74,9 @@ func Run(ctx context.Context, plan *core.Plan, src core.Source, out core.Output)
 		case core.Limit:
 			current = startLimit(runCtx, &workers, current, step)
 
+		case core.Offset:
+			current = startOffset(runCtx, &workers, current, step)
+
 		case core.Project:
 			current = startProject(runCtx, &workers, current, step, i+1)
 		}
@@ -181,6 +184,11 @@ func validatePlan(plan *core.Plan) ([]core.Step, error) {
 		case core.Filter:
 			if step.Predicate == nil {
 				return nil, fmt.Errorf("stage %d: missing predicate", i+1)
+			}
+
+		case core.Offset:
+			if step.Limit < 0 {
+				return nil, fmt.Errorf("stage %d: negative offset %d", i+1, step.Limit)
 			}
 
 		case core.Project:

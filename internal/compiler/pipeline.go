@@ -117,8 +117,11 @@ func compileStage(stage ast.Stage) (core.Step, error) {
 	case "select":
 		return compileSelect(stage)
 
+	case "skip":
+		return compileCountStep(stage, core.Offset)
+
 	case "take":
-		return compileTake(stage)
+		return compileCountStep(stage, core.Limit)
 
 	case "where":
 		return compileWhere(stage)
@@ -131,8 +134,7 @@ func compileStage(stage ast.Stage) (core.Step, error) {
 		"min",
 		"minBy",
 		"orderBy",
-		"orderByDescending",
-		"skip":
+		"orderByDescending":
 
 		return core.Step{}, &Error{
 			Cause: fmt.Errorf("unsupported stage %q", stage.Name.Lexeme),
@@ -147,25 +149,25 @@ func compileStage(stage ast.Stage) (core.Step, error) {
 	}
 }
 
-// compileTake compiles a non-negative integer literal into a limit on the
-// number of records forwarded to the next stage.
-//
-// The limit must fit within an int64. Decimal values, exponents, field
-// references and calculated expressions are rejected.
-func compileTake(stage ast.Stage) (core.Step, error) {
+// compileCountStep compiles a non-negative integer literal for take or skip.
+// The count must fit within int64; calculated expressions are not accepted.
+func compileCountStep(stage ast.Stage, kind core.StepKind) (core.Step, error) {
+	name := stage.Name.Lexeme
+
 	if len(stage.Args) != 1 {
 		return core.Step{}, &Error{
-			Cause: errors.New("take requires exactly one argument"),
+			Cause: fmt.Errorf("%s requires exactly one argument", name),
 			Span:  stage.Name.Span,
 		}
 	}
 
 	arg := stage.Args[0]
 	unwrapped := unwrapGroups(arg)
+
 	literal, ok := unwrapped.(*ast.Literal)
 	if !ok || literal.Kind != token.Number || literal.Raw == "" {
 		return core.Step{}, &Error{
-			Cause: errors.New("take requires a non-negative integer literal"),
+			Cause: fmt.Errorf("%s requires a non-negative integer literal", name),
 			Span:  unwrapped.Span(),
 		}
 	}
@@ -175,7 +177,7 @@ func compileTake(stage ast.Stage) (core.Step, error) {
 	for _, digit := range literal.Raw {
 		if digit < '0' || digit > '9' {
 			return core.Step{}, &Error{
-				Cause: errors.New("take requires a non-negative integer literal"),
+				Cause: fmt.Errorf("%s requires a non-negative integer literal", name),
 				Span:  unwrapped.Span(),
 			}
 		}
@@ -184,7 +186,7 @@ func compileTake(stage ast.Stage) (core.Step, error) {
 	count, err := strconv.ParseInt(literal.Raw, 10, 64)
 	if err != nil {
 		compileErr := &Error{
-			Cause: fmt.Errorf("invalid take count: %w", err),
+			Cause: fmt.Errorf("invalid %s count: %w", name, err),
 			Span:  literal.Range,
 		}
 
@@ -195,7 +197,7 @@ func compileTake(stage ast.Stage) (core.Step, error) {
 	}
 
 	return core.Step{
-		Kind:  core.Limit,
+		Kind:  kind,
 		Limit: count,
 		Span:  stage.Range,
 	}, nil
