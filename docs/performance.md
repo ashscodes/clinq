@@ -1,11 +1,12 @@
 # Performance
 
-These measurements cover in-memory execution on an Apple M1 Pro (darwin/arm64). The pipeline benchmarks used Go 1.27.5 with eight logical processors available to Go. The timings exclude query compilation, JSON processing and external I/O. Hardware, Go version, record shape and filter selectivity all affect the results.
+These measurements cover in-memory execution on an Apple M1 Pro (darwin/arm64). The pipeline benchmarks used Go 1.27.5 with eight logical processors available to Go. The timings exclude query compilation and external I/O. Only the CLI output benchmark includes JSON encoding. Hardware, Go version, record shape and filter selectivity all affect the results.
 
 - [Pipeline throughput](#pipeline-throughput) measures a complete run of a compiled query.
 - [Projection width](#projection-width) isolates the cost of selecting more fields.
 - [Streaming memory](#streaming-memory) tracks heap growth and process memory as input grows.
 - [Expression evaluation](#expression-evaluation) measures one compiled expression against one record.
+- [CLI output cancellation](#cli-output-cancellation) measures the cost of making JSONL writes interruptible.
 - [Reproduce the measurements](#reproduce-the-measurements) gives commands to run from the module root.
 
 ## Pipeline throughput
@@ -94,6 +95,26 @@ For mixed numeric comparisons, every integer from −2⁵³ through 2⁵³ can b
 
 Results are medians of ten runs on an Apple M1 Pro (darwin/arm64). They exclude compilation and I/O. Timings and allocations can vary with hardware, Go version and input data.
 
+## CLI output cancellation
+
+[BenchmarkInterruptibleOutputWriteItem](../cmd/clinq/stdout_test.go) encodes a record containing an ID, a name, an active flag and two tags as JSONL. It writes to `io.Discard` to isolate encoding and cancellation overhead from pipe or terminal throughput. Each operation writes one record. The figures below are medians of five runs.
+
+The CLI originally registered a cancellation callback and created a completion channel for every write. [The current implementation](../cmd/clinq/run.go) registers one callback for the lifetime of the query when the CLI owns stdout. With a background context, this change saved **304 bytes and four allocations per record**.
+
+| Interruptible JSONL output | ns/record | Bytes allocated/record | Allocations/record |
+| --- | ---: | ---: | ---: |
+| Callback per write | 1,009.0 | 664 | 18 |
+| Callback per query | 857.7 | 360 | 14 |
+
+Over a million records, that saves about 290 MiB of cumulative allocations. The following comparison uses the current implementation for both contexts. The cancellable context stays active throughout the benchmark.
+
+| Context | Direct ns/record | Interruptible ns/record | Median overhead |
+| --- | ---: | ---: | ---: |
+| Background | 835.8 | 857.7 | 2.62% |
+| Cancellable | 853.1 | 865.5 | 1.45% |
+
+All four cases reported 360 bytes and 14 allocations per record. The one-time cost of registering the callback is spread across the writes. Separate [cancellation tests](../cmd/clinq/stdout_test.go) verify that cancellation releases a blocked writer and preserves independent write errors.
+
 ## Reproduce the measurements
 
 Run the commands from the repository root. Record `go version`, `go env GOOS GOARCH`, the revision and any changes to the fixtures. Keep race detection separate from performance measurements.
@@ -104,11 +125,12 @@ Run the commands from the repository root. Record `go version`, `go env GOOS GOA
 go test ./internal/executor -run='^$' -bench='^BenchmarkRun$' -benchmem -count=10
 go test ./internal/executor -run='^$' -bench='^BenchmarkProjectionWidths$' -benchmem -benchtime=250ms -count=10
 go test ./internal/compiler -run='^$' -bench='^BenchmarkEvaluate(Expression|Builtin)$' -benchmem -count=10
+go test ./cmd/clinq -run='^$' -bench='^BenchmarkInterruptibleOutputWriteItem$' -benchmem -count=5
 ```
 
 The executor benchmarks report `ns/op`, `B/op` and `allocs/op` for one complete execution. For full scans, divide these figures by the input count to get per-record costs. The expression benchmarks report one evaluation per operation. Compare matching cases using medians or `benchstat`.
 
-To include compilation, numeric comparisons, integer promotion and short-circuit evaluation, run the full benchmark suite.
+To include compilation, numeric comparisons, integer promotion and short-circuit evaluation, run the evaluation, compiler and executor benchmarks.
 
 ```sh
 go test -p=1 ./internal/eval ./internal/compiler ./internal/executor -run='^$' -bench=. -benchmem

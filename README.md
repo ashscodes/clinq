@@ -4,9 +4,29 @@
 
 A LINQ-inspired streaming query engine for JSON and other structured data, written in Go.
 
-`clinq` aims to make data transformations easy to read from left to right. Each stage in a query takes the previous stage’s output and passes its results to the next.
+`clinq` reads a JSON array or JSON Lines (JSONL) from standard input. Chain `where`, `select` and `take` to filter records, choose fields and stop as soon as you have enough results. Records flow through the pipeline in input order.
 
-> **Current status.** `clinq` parses, compiles and runs `where`, `select` and `take` pipelines over in-memory records. [Run the example tests](#development) to try a complete query. JSON and JSON Lines (JSONL) adapters and the CLI are next. The public Go API is still planned.
+## Quick start
+
+Build the CLI from source with Go 1.26 or later. The examples use a POSIX shell.
+
+```sh
+git clone https://github.com/ashscodes/clinq.git
+cd clinq
+go build -o ./dist/clinq ./cmd/clinq
+./dist/clinq --help
+```
+
+Try a query without creating an input file. Quote the query so the shell passes it as one argument.
+
+```sh
+printf '%s\n' '{"name":"Alice","age":32}' '{"name":"Bob","age":16}' |
+  ./dist/clinq --output jsonl 'where(age >= 18).select(name)'
+```
+
+```json
+{"name":"Alice"}
+```
 
 ## Example query
 
@@ -16,9 +36,7 @@ Find the first two adults in a stream of users and return their names and ages.
 where(age >= 18).select(name, age).take(2)
 ```
 
-The example uses JSON notation to show the in-memory records.
-
-**Input**
+Save the following array as `users.json`.
 
 ```json
 [
@@ -29,22 +47,59 @@ The example uses JSON notation to show the in-memory records.
 ]
 ```
 
+Run the query with the default JSON output format.
+
+```sh
+./dist/clinq 'where(age >= 18).select(name, age).take(2)' < users.json
+```
+
 **Output**
 
 ```json
 [
-  { "name": "Alice", "age": 32 },
-  { "name": "Charlie", "age": 24 }
+  { "age": 32, "name": "Alice" },
+  { "age": 24, "name": "Charlie" }
 ]
 ```
 
 `where` excludes Bob, `select` drops the city field and `take(2)` stops after Alice and Charlie.
 
-Once the CLI is available, you'll be able to run the same query against a JSON file.
+## CLI behaviour
 
-```sh
-clinq 'where(age >= 18).select(name, age).take(2)' < users.json
+The first non-whitespace byte selects the input format. A `[` starts an array of objects. A `{` starts JSONL, where each non-blank line must contain one complete object. Empty or whitespace-only input produces zero records.
+
+| Output option | Standard output | No matches |
+| --- | --- | --- |
+| `--output json` (default) | One JSON array followed by a newline | `[]` followed by a newline |
+| `--output jsonl` | One JSON object per line, including a final newline | No output |
+
+The CLI compiles the query before reading input. A full scan checks for trailing data after a JSON array. A query that stops early with `take` can leave later records unvalidated.
+
+**Check the exit status before using the result.** The CLI writes records as they arrive. If a later operation fails, earlier writes remain visible and a JSON array may be incomplete. Help and diagnostics go to standard error.
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | Success or help requested |
+| `1` | Input, evaluation or output failure, or cancellation handled by the CLI |
+| `2` | Invalid arguments or query |
+
+On Unix, the CLI can interrupt blocked pipe reads and writes when it receives SIGINT or SIGTERM. On Windows, a blocked read or write may need the other end of the pipe to send data, drain output or close before the command can exit.
+
+## Go API
+
+Import [`github.com/ashscodes/clinq`](clinq.go) to compile a query once and reuse it with your own `clinq.Source` and `clinq.Output`. The API is still evolving. The bundled JSON adapters are internal to the module.
+
+```go
+func adults(ctx context.Context, src clinq.Source, out clinq.Output) error {
+	query, err := clinq.Compile("where(age >= 18).select(name, age).take(2)")
+	if err != nil {
+		return err
+	}
+	return query.Run(ctx, src, out)
+}
 ```
+
+A source emits read-only `clinq.Item` records in order. An output receives `Begin`, then one `WriteItem` per result and finally `End` on success. Both endpoints must cooperate with cancellation, including arranging to unblock any pending I/O. See the [Go API tests](clinq_test.go) for example implementations.
 
 ## Query language
 
@@ -134,7 +189,7 @@ On an Apple M1 Pro, `where(active)` processed **2.05 million input records per s
 
 In a separate experiment with one million generated records and an output that retained none, sampled Go heap growth stayed below **3.5 MiB** for all three queries tested.
 
-See [performance measurements and reproduction commands](docs/performance.md) for expression timings, pipeline throughput, projection costs and memory usage.
+See [performance measurements and reproduction commands](docs/performance.md) for expression timings, pipeline throughput, projection costs, memory usage and CLI output cancellation overhead.
 
 ## Architecture
 
@@ -158,17 +213,19 @@ When `take` reaches its limit, it stops upstream work and lets downstream stages
 - [x] Values and expression compilation
 - [x] Pipeline parsing and plan compilation
 - [x] In-memory execution and stream lifecycle
-- [ ] JSON and JSONL adapters, CLI and first end-to-end queries
+- [x] JSON and JSONL adapters, CLI and first end-to-end queries
+- [x] Go API for compiling and running queries
 - [ ] Remaining operators and aggregates
-- [ ] Public Go API and release preparation
+- [ ] API stabilisation and release preparation
 
 ## Development
 
-Use Go 1.26 or later. The project currently uses only the Go standard library.
+The project uses only the Go standard library. Follow the [quick start](#quick-start) to build the CLI, then run these commands from the repository root.
+
+The [CLI smoke test](cmd/clinq/run_test.go) builds the executable and checks successful output, an invalid query and partial output after malformed input.
 
 ```sh
-git clone https://github.com/ashscodes/clinq.git
-cd clinq
+go test ./cmd/clinq -run '^TestCLIExecutableSmoke$' -v
 ```
 
 The [execution tests](internal/executor/executor_test.go) run `where(age >= 18).select(name).take(2)` against a fixed set of records and a source that repeats indefinitely. Both tests expect the same two names in order. The second also checks that the source has stopped before output is finalised.
@@ -192,16 +249,35 @@ go test ./internal/compiler -run '^TestCompileExpressionAcrossRecords$' -v
 
 ### Build and test
 
-`go build ./...` checks that the packages compile. There is no CLI binary yet.
-
 ```sh
 go build ./...
 go test ./...
 ```
 
+### Optional Makefile shortcuts
+
+If you have Make installed, the [Makefile](Makefile) provides shortcuts for common development tasks.
+
+| Command | Description |
+| --- | --- |
+| `make` | Run tests, vet and build |
+| `make build-cli` | Build the CLI in `dist/` with the OS and architecture in the filename |
+| `make test` | Run all tests |
+| `make race` | Run tests with race detection |
+| `make fuzz` | Run the executor's `FuzzRun` target for 30 seconds |
+| `make bench` | Run benchmarks with allocation statistics |
+| `make test-extended` | Run verbose tests, fuzzing and benchmarks |
+
+You can choose a different fuzz target or adjust how long each benchmark runs.
+
+```sh
+make fuzz FUZZ_PACKAGE=./internal/adapter/json FUZZ_TARGET=FuzzJSONSource FUZZTIME=60s
+make bench BENCHTIME=3s
+```
+
 ### CI checks
 
-The [CI workflow](.github/workflows/ci.yml) checks formatting, runs static analysis, builds the packages and runs the tests with race detection and coverage. It runs on pushes to `main` and pull requests targeting `main`.
+The [CI workflow](.github/workflows/ci.yml) builds and tests the project on Linux, macOS and Windows for pushes and pull requests targeting `main`. Linux also checks formatting and runs `go vet`, race detection and coverage.
 
 ```sh
 gofmt -l .
@@ -227,14 +303,16 @@ go test ./internal/compiler -run='^$' -fuzz='^FuzzCompilePipeline$' -fuzztime=30
 go test ./internal/eval -run='^$' -fuzz='^FuzzCheckedArithmetic$' -fuzztime=30s
 go test ./internal/eval -run='^$' -fuzz='^FuzzCompareMixedNumbers$' -fuzztime=30s
 go test ./internal/executor -run='^$' -fuzz='^FuzzRun$' -fuzztime=30s
+go test ./internal/adapter/json -run='^$' -fuzz='^FuzzJSONSource$' -fuzztime=30s
 ```
 
 ## Project structure
 
-All implementation packages are private to the module while the public API takes shape.
-
 | Package | Responsibility |
 | --- | --- |
+| [clinq](clinq.go) | Public query API and record, source and output types |
+| [cmd/clinq](cmd/clinq) | Command-line arguments, standard streams and signal handling |
+| [internal/adapter/json](internal/adapter/json) | Streaming JSON and JSONL input, number normalisation and output framing |
 | [internal/ast](internal/ast) | Expression, stage and pipeline nodes |
 | [internal/compiler](internal/compiler) | Expression compilation, stage validation and query planning |
 | [internal/core](internal/core) | Records, evaluators, compiled plans and I/O interfaces |
