@@ -262,16 +262,28 @@ func TestCLITakeOneExitsWhileStdinRemainsOpen(t *testing.T) {
 	executable := buildCLI(t)
 
 	tests := []struct {
-		name  string
-		input string
+		name       string
+		args       []string
+		input      string
+		wantStdout string
 	}{
 		{
-			name:  "JSON array",
-			input: `[{"id":1},`,
+			name:       "JSONL output from open JSON array",
+			args:       []string{"--output", "jsonl", "take(1)"},
+			input:      `[{"id":1},`,
+			wantStdout: "{\"id\":1}\n",
 		},
 		{
-			name:  "JSONL",
-			input: "{\"id\":1}\n",
+			name:       "JSONL output from open JSONL input",
+			args:       []string{"--output", "jsonl", "take(1)"},
+			input:      "{\"id\":1}\n",
+			wantStdout: "{\"id\":1}\n",
+		},
+		{
+			name:       "JSON output closes array",
+			args:       []string{"take(1)"},
+			input:      `[{"id":1},`,
+			wantStdout: "[{\"id\":1}]\n",
 		},
 	}
 
@@ -280,17 +292,42 @@ func TestCLITakeOneExitsWhileStdinRemainsOpen(t *testing.T) {
 			code, stdout, stderr := runCLIWithOpenStdin(
 				t,
 				executable,
-				[]string{"--output", "jsonl", "take(1)"},
+				tt.args,
 				tt.input)
 
 			if code != 0 {
 				t.Fatalf("got exit code %d, want 0; stderr: %s", code, stderr)
 			}
 
-			if stdout != "{\"id\":1}\n" {
-				t.Fatalf("got stdout %q, want %q", stdout, "{\"id\":1}\n")
+			if stdout != tt.wantStdout {
+				t.Fatalf("got stdout %q, want %q", stdout, tt.wantStdout)
+			}
+
+			if stderr != "" {
+				t.Fatalf("got stderr %q, want empty stderr", stderr)
 			}
 		})
+	}
+}
+
+func TestCLITakeZeroExitsWhileStdinRemainsOpen(t *testing.T) {
+	executable := buildCLI(t)
+	code, stdout, stderr := runCLIWithOpenStdin(
+		t,
+		executable,
+		[]string{"--output", "jsonl", "take(0)"},
+		"")
+
+	if code != 0 {
+		t.Fatalf("got exit code %d, want 0; stderr: %s", code, stderr)
+	}
+
+	if stdout != "" {
+		t.Fatalf("got stdout %q, want empty stdout", stdout)
+	}
+
+	if stderr != "" {
+		t.Fatalf("got stderr %q, want empty stderr", stderr)
 	}
 }
 
@@ -1025,7 +1062,13 @@ func runCLIWithOpenStdin(
 	case <-ctx.Done():
 		_ = stdinWriter.Close()
 		waitErr = <-waitDone
-		t.Fatalf("CLI did not exit while stdin remained open: %v", waitErr)
+		t.Fatalf(
+			"CLI did not exit while stdin remained open: context %v, wait %v, process state %v, stdout %q, stderr %q",
+			ctx.Err(),
+			waitErr,
+			command.ProcessState,
+			stdout.String(),
+			stderr.String())
 	}
 
 	code := 0
