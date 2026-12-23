@@ -1,0 +1,1040 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+type cancelOnReadCloser struct {
+	reader io.Reader
+	cancel context.CancelFunc
+	closed bool
+}
+
+func (r *cancelOnReadCloser) Close() error {
+	r.closed = true
+	return nil
+}
+
+func (r *cancelOnReadCloser) Read(data []byte) (int, error) {
+	n, err := r.reader.Read(data)
+	if n > 0 {
+		r.cancel()
+	}
+	return n, err
+}
+
+type cancelOnWriteCloser struct {
+	buffer bytes.Buffer
+	cancel context.CancelFunc
+	closed atomic.Bool
+}
+
+func (w *cancelOnWriteCloser) Close() error {
+	w.closed.Store(true)
+	return nil
+}
+
+func (w *cancelOnWriteCloser) Write(data []byte) (int, error) {
+	n, err := w.buffer.Write(data)
+	if n > 0 {
+		w.cancel()
+	}
+	return n, err
+}
+
+type countingReader struct {
+	reader io.Reader
+	reads  int
+}
+
+func (r *countingReader) Read(data []byte) (int, error) {
+	r.reads++
+	return r.reader.Read(data)
+}
+
+type countingWriter struct {
+	buffer bytes.Buffer
+	writes int
+}
+
+func (w *countingWriter) Write(data []byte) (int, error) {
+	w.writes++
+	return w.buffer.Write(data)
+}
+
+type failureWriter struct {
+	err    error
+	writes int
+}
+
+func (w *failureWriter) Write(data []byte) (int, error) {
+	w.writes++
+	return 0, w.err
+}
+
+func TestCLIExecutableSmoke(t *testing.T) {
+	executable := buildCLI(t)
+
+	tests := []struct {
+		name                string
+		args                []string
+		input               string
+		wantCode            int
+		wantStdout          string
+		wantStderrSubstring string
+	}{
+		{
+			name:       "successful JSON query",
+			args:       []string{"select(name)"},
+			input:      `[{"name":"Alice"}]`,
+			wantCode:   0,
+			wantStdout: "[{\"name\":\"Alice\"}]\n",
+		},
+		{
+			name:                "compile failure",
+			args:                []string{"where(@)"},
+			input:               `[]`,
+			wantCode:            2,
+			wantStderrSubstring: "lex:",
+		},
+		{
+			name:                "malformed second JSONL record",
+			args:                []string{"where(true)"},
+			input:               "{\"name\":\"Alice\"}\n{malformed}\n",
+			wantCode:            1,
+			wantStdout:          `[{"name":"Alice"}`,
+			wantStderrSubstring: "line 2",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			code, stdout, stderr := runCLIExecutable(t, executable, tt.args, tt.input)
+			if code != tt.wantCode {
+				t.Fatalf("got exit code %d, want %d; stderr: %s", code, tt.wantCode, stderr)
+			}
+
+			if stdout != tt.wantStdout {
+				t.Fatalf("got stdout %q, want %q", stdout, tt.wantStdout)
+			}
+
+			if tt.wantStderrSubstring != "" &&
+				!strings.Contains(stderr, tt.wantStderrSubstring) {
+				t.Fatalf("got stderr %q, want it to contain %q", stderr, tt.wantStderrSubstring)
+			}
+		})
+	}
+}
+
+func TestCLIInterruptsBlockedFullScan(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("os.Interrupt is not supported on Windows")
+	}
+
+	executable := buildCLI(t)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+
+	stdinReader, stdinWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer stdinReader.Close()
+	defer stdinWriter.Close()
+
+	command := exec.CommandContext(ctx, executable, "where(true)")
+	command.Stdin = stdinReader
+
+	stdout, err := command.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stderr, err := command.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = command.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	waited := false
+
+	defer func() {
+		if !waited {
+			_ = command.Process.Kill()
+			_ = command.Wait()
+		}
+	}()
+
+	err = stdinReader.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = io.WriteString(stdinWriter, "{\"id\":1}\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wantPrefix := `[{"id":1}`
+	prefix := make([]byte, len(wantPrefix))
+	_, err = io.ReadFull(stdout, prefix)
+	if err != nil {
+		t.Fatalf("waiting for first output record: %v", err)
+	}
+
+	if string(prefix) != wantPrefix {
+		t.Fatalf("got output prefix %q, want %q", prefix, wantPrefix)
+	}
+
+	err = command.Process.Signal(os.Interrupt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type pipeResult struct {
+		data []byte
+		err  error
+	}
+
+	stdoutDone := make(chan pipeResult, 1)
+
+	go func() {
+		data, err := io.ReadAll(stdout)
+		stdoutDone <- pipeResult{data: data, err: err}
+	}()
+
+	stderrDone := make(chan pipeResult, 1)
+
+	go func() {
+		data, err := io.ReadAll(stderr)
+		stderrDone <- pipeResult{data: data, err: err}
+	}()
+
+	stdoutResult := <-stdoutDone
+	if stdoutResult.err != nil {
+		t.Fatalf("reading stdout: %v", stdoutResult.err)
+	}
+
+	stderrResult := <-stderrDone
+	if stderrResult.err != nil {
+		t.Fatalf("reading stderr: %v", stderrResult.err)
+	}
+
+	waitErr := command.Wait()
+	waited = true
+
+	if ctx.Err() != nil {
+		t.Fatalf("CLI did not exit after interrupt: %v", ctx.Err())
+	}
+
+	var exitErr *exec.ExitError
+	if !errors.As(waitErr, &exitErr) {
+		t.Fatalf("got wait error %v, want exit status 1", waitErr)
+	}
+
+	if exitErr.ExitCode() != 1 {
+		t.Fatalf("got exit code %d, want 1; stderr: %s", exitErr.ExitCode(), stderrResult.data)
+	}
+
+	if !bytes.Contains(stderrResult.data, []byte("context canceled")) {
+		t.Fatalf("got stderr %q, want cancellation diagnostic", stderrResult.data)
+	}
+}
+
+func TestCLITakeOneExitsWhileStdinRemainsOpen(t *testing.T) {
+	executable := buildCLI(t)
+
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{
+			name:  "JSON array",
+			input: `[{"id":1},`,
+		},
+		{
+			name:  "JSONL",
+			input: "{\"id\":1}\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			code, stdout, stderr := runCLIWithOpenStdin(
+				t,
+				executable,
+				[]string{"--output", "jsonl", "take(1)"},
+				tt.input)
+
+			if code != 0 {
+				t.Fatalf("got exit code %d, want 0; stderr: %s", code, stderr)
+			}
+
+			if stdout != "{\"id\":1}\n" {
+				t.Fatalf("got stdout %q, want %q", stdout, "{\"id\":1}\n")
+			}
+		})
+	}
+}
+
+func TestCLIWaitsForAdditionalInput(t *testing.T) {
+	executable := buildCLI(t)
+
+	stdinReader, stdinWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer stdinReader.Close()
+	defer stdinWriter.Close()
+
+	runCLIWaitsForAdditionalInput(t, executable, stdinReader, stdinWriter)
+}
+
+func TestParseArgs(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want parsedArgs
+	}{
+		{
+			name: "query defaults to JSON",
+			args: []string{"where(true)"},
+			want: parsedArgs{
+				query:        "where(true)",
+				outputFormat: outputJSON,
+			},
+		},
+		{
+			name: "output option before query",
+			args: []string{"--output", "jsonl", "where(true)"},
+			want: parsedArgs{
+				query:        "where(true)",
+				outputFormat: outputJSONL,
+			},
+		},
+		{
+			name: "output option after query",
+			args: []string{"where(true)", "--output", "jsonl"},
+			want: parsedArgs{
+				query:        "where(true)",
+				outputFormat: outputJSONL,
+			},
+		},
+		{
+			name: "double dash ends option parsing",
+			args: []string{"--", "--output"},
+			want: parsedArgs{
+				query:        "--output",
+				outputFormat: outputJSON,
+			},
+		},
+		{
+			name: "short help",
+			args: []string{"-h"},
+			want: parsedArgs{
+				outputFormat: outputJSON,
+				help:         true,
+			},
+		},
+		{
+			name: "long help",
+			args: []string{"--help"},
+			want: parsedArgs{
+				outputFormat: outputJSON,
+				help:         true,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseArgs(tt.args)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got != tt.want {
+				t.Fatalf("got %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseArgsRejectsInvalidInput(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{name: "missing query"},
+		{
+			name: "empty query",
+			args: []string{""},
+		},
+		{
+			name: "extra positional argument",
+			args: []string{"query", "extra"},
+		},
+		{
+			name: "unknown option",
+			args: []string{"--verbose", "query"},
+		},
+		{
+			name: "missing output value",
+			args: []string{"query", "--output"},
+		},
+		{
+			name: "invalid output format",
+			args: []string{"--output", "yaml", "query"},
+		},
+		{
+			name: "repeated output option",
+			args: []string{"--output", "json", "--output", "jsonl", "query"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := parseArgs(tt.args)
+			if err == nil {
+				t.Fatal("expected argument error")
+			}
+		})
+	}
+}
+
+func TestRunCompileErrorsDoNotTouchResultEndpoints(t *testing.T) {
+	queries := []struct {
+		name  string
+		query string
+	}{
+		{
+			name:  "lex error",
+			query: "where(@)",
+		},
+		{
+			name:  "parse error",
+			query: "where(age > )",
+		},
+		{
+			name:  "compile error",
+			query: "take(-1)",
+		},
+	}
+
+	for _, tt := range queries {
+		t.Run(tt.name, func(t *testing.T) {
+			stdin := &countingReader{
+				reader: strings.NewReader(`[{"name":"Alice"}]`),
+			}
+
+			stdout := &countingWriter{}
+
+			var stderr bytes.Buffer
+			code := run(
+				context.Background(),
+				[]string{tt.query},
+				stdin,
+				stdout,
+				&stderr)
+
+			if code != 2 {
+				t.Fatalf("got exit code %d, want 2; stderr: %s", code, stderr.String())
+			}
+
+			if stdin.reads != 0 {
+				t.Fatalf("stdin read %d times, want no reads", stdin.reads)
+			}
+
+			if stdout.writes != 0 {
+				t.Fatalf("stdout written %d times, want no writes", stdout.writes)
+			}
+
+			if stderr.Len() == 0 {
+				t.Fatal("expected a compilation diagnostic on stderr")
+			}
+		})
+	}
+}
+
+func TestRunDoesNotCloseBorrowedInputOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	stdin := &cancelOnReadCloser{
+		reader: strings.NewReader(`[{"name":"Alice"}]`),
+		cancel: cancel,
+	}
+
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	code := run(
+		ctx,
+		[]string{"where(true)"},
+		stdin,
+		&stdout,
+		&stderr)
+
+	if code != 1 {
+		t.Fatalf("got exit code %d, want 1; stderr: %s", code, stderr.String())
+	}
+
+	if !strings.Contains(stderr.String(), "context canceled") {
+		t.Fatalf("got stderr %q, want a cancellation diagnostic", stderr.String())
+	}
+
+	if stdin.closed {
+		t.Fatal("run closed borrowed stdin")
+	}
+}
+
+func TestRunDoesNotCloseBorrowedOutputOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	stdout := &cancelOnWriteCloser{cancel: cancel}
+	var stderr bytes.Buffer
+	code := runWithInputFactory(
+		ctx,
+		[]string{"--output", "jsonl", "where(true)"},
+		strings.NewReader("{\"name\":\"Alice\"}\n"),
+		nil,
+		func() (io.WriteCloser, bool, error) {
+			return stdout, false, nil
+		},
+		stdout,
+		&stderr)
+
+	if code != 1 {
+		t.Fatalf("got exit code %d, want 1; stderr: %s", code, stderr.String())
+	}
+
+	if !strings.Contains(stderr.String(), "context canceled") {
+		t.Fatalf("got stderr %q, want a cancellation diagnostic", stderr.String())
+	}
+
+	if stdout.closed.Load() {
+		t.Fatal("run closed borrowed stdout")
+	}
+}
+
+func TestRunEvaluationErrorIncludesStageAndRecord(t *testing.T) {
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	code := run(
+		context.Background(),
+		[]string{"select(missing)"},
+		strings.NewReader(`{}`),
+		&stdout,
+		&stderr)
+
+	if code != 1 {
+		t.Fatalf("got exit code %d, want 1; stderr: %s", code, stderr.String())
+	}
+
+	for _, want := range []string{
+		"evaluate",
+		"stage 1 (select)",
+		"record 1",
+	} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("got stderr %q, want it to contain %q", stderr.String(), want)
+		}
+	}
+}
+
+func TestRunHelpAndInvalidArguments(t *testing.T) {
+	tests := []struct {
+		name       string
+		args       []string
+		wantCode   int
+		wantStderr []string
+	}{
+		{
+			name:     "help",
+			args:     []string{"--help"},
+			wantCode: 0,
+			wantStderr: []string{
+				"Usage:",
+				"Description:",
+				"Options:",
+				"Examples:",
+				"json (default)",
+				"Output defaults to JSON and can be selected independently",
+				"cat users.jsonl | clinq 'where(active).select(name)'",
+				"cat users.json | clinq --output jsonl",
+				"where(age >= 18).select(name)",
+				"where(active).select(name)",
+			},
+		},
+		{
+			name:     "invalid option",
+			args:     []string{"--unknown"},
+			wantCode: 2,
+			wantStderr: []string{
+				"unknown option",
+				"Usage:",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stdin := &countingReader{
+				reader: strings.NewReader(`[{"name":"Alice"}]`),
+			}
+
+			stdout := &countingWriter{}
+			var stderr bytes.Buffer
+
+			code := run(
+				context.Background(),
+				tt.args,
+				stdin,
+				stdout,
+				&stderr)
+
+			if code != tt.wantCode {
+				t.Fatalf("got exit code %d, want %d", code, tt.wantCode)
+			}
+
+			for _, want := range tt.wantStderr {
+				if !strings.Contains(stderr.String(), want) {
+					t.Fatalf("got stderr %q, want it to contain %q", stderr.String(), want)
+				}
+			}
+
+			if stdin.reads != 0 {
+				t.Fatalf("stdin read %d times, want no reads", stdin.reads)
+			}
+
+			if stdout.writes != 0 {
+				t.Fatalf("stdout written %d times, want no writes", stdout.writes)
+			}
+		})
+	}
+}
+
+func TestRunInputErrorReturnsOne(t *testing.T) {
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	code := run(
+		context.Background(),
+		[]string{"select(name)"},
+		strings.NewReader("["),
+		&stdout,
+		&stderr)
+
+	if code != 1 {
+		t.Fatalf("got exit code %d, want 1; stderr: %s", code, stderr.String())
+	}
+
+	if stderr.Len() == 0 {
+		t.Fatal("expected an input diagnostic on stderr")
+	}
+}
+
+func TestRunMalformedSecondJSONLRecordReturnsPartialJSON(t *testing.T) {
+	input := "{\"name\":\"Alice\"}\n{malformed}\n"
+
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+
+	code := run(
+		context.Background(),
+		[]string{"where(true)"},
+		strings.NewReader(input),
+		&stdout,
+		&stderr)
+
+	if code != 1 {
+		t.Fatalf("got exit code %d, want 1; stderr: %s", code, stderr.String())
+	}
+
+	if !strings.Contains(stderr.String(), "line 2") {
+		t.Fatalf("got stderr %q, want a line 2 diagnostic", stderr.String())
+	}
+
+	got := stdout.String()
+	want := `[{"name":"Alice"}`
+	if got != want {
+		t.Fatalf("got partial stdout %q, want %q", got, want)
+	}
+
+	if strings.HasSuffix(got, "]\n") {
+		t.Fatalf("stdout unexpectedly has a closing JSON bracket: %q", got)
+	}
+}
+
+func TestRunOutputWriterFailureReturnsOne(t *testing.T) {
+	stdin := strings.NewReader(`[{"name":"Alice"}]`)
+	stdout := &failureWriter{
+		err: errors.New("injected output failure"),
+	}
+
+	var stderr bytes.Buffer
+
+	code := run(
+		context.Background(),
+		[]string{"select(name)"},
+		stdin,
+		stdout,
+		&stderr)
+
+	if code != 1 {
+		t.Fatalf("got exit code %d, want 1; stderr: %s", code, stderr.String())
+	}
+
+	if !strings.Contains(stderr.String(), "injected output failure") {
+		t.Fatalf("got stderr %q, want the writer error", stderr.String())
+	}
+
+	if stdout.writes != 1 {
+		t.Fatalf("stdout write called %d times, want 1", stdout.writes)
+	}
+}
+
+func TestRunPreCanceledContextReturnsOne(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	stdin := &countingReader{
+		reader: strings.NewReader(`[{"name":"Alice"}]`),
+	}
+
+	stdout := &countingWriter{}
+	var stderr bytes.Buffer
+
+	code := run(
+		ctx,
+		[]string{"select(name)"},
+		stdin,
+		stdout,
+		&stderr)
+
+	if code != 1 {
+		t.Fatalf("got exit code %d, want 1; stderr: %s", code, stderr.String())
+	}
+
+	if !strings.Contains(stderr.String(), "context canceled") {
+		t.Fatalf("got stderr %q, want a cancellation diagnostic", stderr.String())
+	}
+
+	if stdin.reads != 0 {
+		t.Fatalf("stdin read %d times, want no reads", stdin.reads)
+	}
+
+	if stdout.writes != 0 {
+		t.Fatalf("stdout written %d times, want no writes", stdout.writes)
+	}
+}
+
+func TestRunSuccessfulOutputFormats(t *testing.T) {
+	tests := []struct {
+		args       []string
+		input      string
+		name       string
+		wantOutput string
+	}{
+		{
+			name:       "array input to JSON output",
+			args:       []string{"select(name)"},
+			input:      `[{"name":"Alice"},{"name":"Bob"}]`,
+			wantOutput: "[{\"name\":\"Alice\"},{\"name\":\"Bob\"}]\n",
+		},
+		{
+			name:       "array input to JSONL output",
+			args:       []string{"--output", "jsonl", "select(name)"},
+			input:      `[{"name":"Alice"},{"name":"Bob"}]`,
+			wantOutput: "{\"name\":\"Alice\"}\n{\"name\":\"Bob\"}\n",
+		},
+		{
+			name:       "JSONL input to JSON output",
+			args:       []string{"select(name)"},
+			input:      "{\"name\":\"Alice\"}\n{\"name\":\"Bob\"}\n",
+			wantOutput: "[{\"name\":\"Alice\"},{\"name\":\"Bob\"}]\n",
+		},
+		{
+			name:       "JSONL input to JSONL output",
+			args:       []string{"--output", "jsonl", "select(name)"},
+			input:      "{\"name\":\"Alice\"}\n{\"name\":\"Bob\"}\n",
+			wantOutput: "{\"name\":\"Alice\"}\n{\"name\":\"Bob\"}\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout bytes.Buffer
+			var stderr bytes.Buffer
+
+			code := run(
+				context.Background(),
+				tt.args,
+				strings.NewReader(tt.input),
+				&stdout,
+				&stderr)
+
+			if code != 0 {
+				t.Fatalf("got exit code %d, want 0; stderr: %s", code, stderr.String())
+			}
+
+			got := stdout.String()
+			if got != tt.wantOutput {
+				t.Fatalf("got stdout %q, want %q", got, tt.wantOutput)
+			}
+
+			got = stderr.String()
+			if got != "" {
+				t.Fatalf("got stderr %q, want empty", got)
+			}
+		})
+	}
+}
+
+func buildCLI(t *testing.T) string {
+	t.Helper()
+
+	name := "clinq"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	executable := filepath.Join(t.TempDir(), name)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+
+	command := exec.CommandContext(ctx, "go", "build", "-o", executable, ".")
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
+
+	err := command.Run()
+	if err != nil {
+		t.Fatalf("building CLI: %v\n%s", err, stderr.String())
+	}
+	return executable
+}
+
+func runCLIExecutable(
+	t *testing.T,
+	executable string,
+	args []string,
+	input string) (int, string, string) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	command := exec.CommandContext(ctx, executable, args...)
+	command.Stdin = strings.NewReader(input)
+
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+
+	err := command.Run()
+	if ctx.Err() != nil {
+		t.Fatalf("CLI command timed out: %v", ctx.Err())
+	}
+
+	code := 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("running CLI: %v; stderr: %s", err, stderr.String())
+		}
+		code = exitErr.ExitCode()
+	}
+	return code, stdout.String(), stderr.String()
+}
+
+func runCLIWaitsForAdditionalInput(
+	t *testing.T,
+	executable string,
+	stdinReader, stdinWriter *os.File) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	command := exec.CommandContext(
+		ctx,
+		executable,
+		"--output",
+		"jsonl",
+		"where(true)")
+
+	command.Stdin = stdinReader
+
+	stdout, err := command.StdoutPipe()
+	if err != nil {
+		t.Fatalf("creating stdout pipe: %v", err)
+	}
+
+	var stderr bytes.Buffer
+	command.Stderr = &stderr
+
+	err = command.Start()
+	if err != nil {
+		t.Fatalf("starting CLI: %v", err)
+	}
+
+	waited := false
+
+	defer func() {
+		if !waited {
+			_ = command.Process.Kill()
+			_ = command.Wait()
+		}
+	}()
+
+	_, err = io.WriteString(stdinWriter, "{\"id\":1}\n")
+	if err != nil {
+		t.Fatalf("writing first input record: %v", err)
+	}
+
+	const firstOutput = "{\"id\":1}\n"
+	first := make([]byte, len(firstOutput))
+	_, err = io.ReadFull(stdout, first)
+	if err != nil {
+		t.Fatalf("waiting for first output record: %v", err)
+	}
+
+	if string(first) != firstOutput {
+		t.Fatalf("got first output %q, want %q", first, firstOutput)
+	}
+
+	_, err = io.WriteString(stdinWriter, "{\"id\":2}\n")
+	if err != nil {
+		t.Fatalf("writing second input record: %v", err)
+	}
+
+	const secondOutput = "{\"id\":2}\n"
+	second := make([]byte, len(secondOutput))
+	_, err = io.ReadFull(stdout, second)
+	if err != nil {
+		t.Fatalf("waiting for second output record: %v", err)
+	}
+
+	if string(second) != secondOutput {
+		t.Fatalf("got second output %q, want %q", second, secondOutput)
+	}
+
+	err = stdinWriter.Close()
+	if err != nil {
+		t.Fatalf("closing stdin writer: %v", err)
+	}
+
+	remaining, err := io.ReadAll(stdout)
+	if err != nil {
+		t.Fatalf("reading remaining stdout: %v", err)
+	}
+
+	if len(remaining) != 0 {
+		t.Fatalf("got unexpected extra stdout %q", remaining)
+	}
+
+	waitErr := command.Wait()
+	waited = true
+	if ctx.Err() != nil {
+		t.Fatalf("CLI did not exit before timeout: %v", ctx.Err())
+	}
+
+	if waitErr != nil {
+		t.Fatalf("CLI exited with error: %v; stderr: %s", waitErr, stderr.String())
+	}
+
+	if stderr.Len() != 0 {
+		t.Fatalf("got stderr %q, want empty", stderr.String())
+	}
+}
+
+func runCLIWithOpenStdin(
+	t *testing.T,
+	executable string,
+	args []string,
+	input string) (int, string, string) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+
+	stdinReader, stdinWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer stdinReader.Close()
+	defer stdinWriter.Close()
+
+	command := exec.CommandContext(ctx, executable, args...)
+	command.Stdin = stdinReader
+
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	command.Stdout = &stdout
+	command.Stderr = &stderr
+
+	err = command.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = stdinReader.Close()
+	if err != nil {
+		_ = command.Process.Kill()
+		_ = command.Wait()
+		t.Fatal(err)
+	}
+
+	_, err = io.WriteString(stdinWriter, input)
+	if err != nil {
+		_ = command.Process.Kill()
+		_ = command.Wait()
+		t.Fatalf("writing initial stdin: %v", err)
+	}
+
+	waitDone := make(chan error, 1)
+
+	go func() {
+		waitDone <- command.Wait()
+	}()
+
+	var waitErr error
+	select {
+	case waitErr = <-waitDone:
+	case <-ctx.Done():
+		_ = stdinWriter.Close()
+		waitErr = <-waitDone
+		t.Fatalf("CLI did not exit while stdin remained open: %v", waitErr)
+	}
+
+	code := 0
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(waitErr, &exitErr) {
+			t.Fatalf("running CLI: %v; stderr: %s", waitErr, stderr.String())
+		}
+		code = exitErr.ExitCode()
+	}
+	return code, stdout.String(), stderr.String()
+}
