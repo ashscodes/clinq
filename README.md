@@ -28,6 +28,8 @@ printf '%s\n' '{"name":"Alice","age":32}' '{"name":"Bob","age":16}' |
 {"name":"Alice"}
 ```
 
+Try a larger dataset in [Investigate a checkout incident](sample/README.md). Use `clinq` to find the first checkout 503, filter by city and isolate slow requests among 100,000 synthetic HTTP records.
+
 ## Example query
 
 Find the first two adults in a stream of users and return their names and ages.
