@@ -25,7 +25,8 @@ type Output interface {
 type Source interface {
 	// Read calls emit sequentially with canonical records and must not retain
 	// it. It must stop and return the first emit error unchanged. Emitted
-	// records remain read-only, and Read must cooperate with context
-	// cancellation.
+	// records remain read-only. Read must return promptly after cancellation;
+	// checking ctx before a blocking read is insufficient because cancellation
+	// cannot unblock an arbitrary io.Reader.
 	Read(ctx context.Context, emit func(Item) error) error
 }
