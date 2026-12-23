@@ -1,0 +1,92 @@
+# Development
+
+The project uses only the Go standard library. Follow the [quick start](../README.md#quick-start) to build the CLI, then run these commands from the repository root.
+
+## Build and test
+
+```sh
+go build ./...
+go test ./...
+```
+
+## Focused tests
+
+The [CLI smoke test](../cmd/clinq/run_test.go) builds the executable and checks successful output, an invalid query and partial output after malformed input.
+
+```sh
+go test ./cmd/clinq -run '^TestCLIExecutableSmoke$' -v
+```
+
+The [execution tests](../internal/executor/executor_test.go) run `where(age >= 18).select(name).take(2)` against a fixed set of records and a source that repeats indefinitely. Both tests expect the same two names in order. The second also checks that the source has stopped before output is finalised.
+
+```sh
+go test ./internal/executor -run '^TestRunPipeline(EndlessSource)?$' -v
+```
+
+The [compiler test](../internal/compiler/pipeline_test.go) checks the three steps of the query above and evaluates the predicate and projection for ages 17 and 18.
+
+```sh
+go test ./internal/compiler -run '^TestCompilePipelineComplete$' -v
+```
+
+Run the [precedence test](../internal/parser/expression/expression_test.go) to check the [expression tree](architecture.md#preparing-the-query), then the [compiler test](../internal/compiler/compiler_test.go) to see how the same expression behaves across records.
+
+```sh
+go test ./internal/parser/expression -run '^TestParsePrecedence$' -v
+go test ./internal/compiler -run '^TestCompileExpressionAcrossRecords$' -v
+```
+
+## Optional Makefile shortcuts
+
+If you have Make installed, the [Makefile](../Makefile) provides shortcuts for common development tasks.
+
+| Command | Description |
+| --- | --- |
+| `make` | Run tests, vet and build |
+| `make build-cli` | Build the CLI in `dist/` with the OS and architecture in the filename |
+| `make sample` | Generate the sample log. Override the default size with `make sample COUNT=1000000` |
+| `make test` | Run all tests |
+| `make race` | Run tests with race detection |
+| `make fuzz` | Run the executor's `FuzzRun` target for 30 seconds |
+| `make bench` | Run benchmarks with allocation statistics |
+| `make test-extended` | Run verbose tests, fuzzing and benchmarks |
+
+You can choose a different fuzz target or adjust how long each benchmark runs.
+
+```sh
+make fuzz FUZZ_PACKAGE=./internal/adapter/json FUZZ_TARGET=FuzzJSONSource FUZZTIME=60s
+make bench BENCHTIME=3s
+```
+
+## CI checks
+
+The [CI workflow](../.github/workflows/ci.yml) builds and tests the project on Linux, macOS and Windows for pushes and pull requests targeting `main`. Linux also checks formatting and runs `go vet`, race detection and coverage.
+
+```sh
+gofmt -l .
+go vet ./...
+go build ./...
+go test -race -cover ./...
+```
+
+A clean formatting check prints no filenames.
+
+## Fuzz testing
+
+The [executor fuzz test](../internal/executor/reference_test.go) compares streaming execution with a synchronous reference model. It checks record order, results emitted before a failure, error locations and whether execution changes the input records.
+
+Regular tests run the seed cases. To explore additional inputs, run each fuzz target separately.
+
+```sh
+go test ./internal/lexer -run='^$' -fuzz='^FuzzLexer$' -fuzztime=30s
+go test ./internal/parser/expression -run='^$' -fuzz='^FuzzExpression$' -fuzztime=30s
+go test ./internal/parser/pipeline -run='^$' -fuzz='^FuzzPipeline$' -fuzztime=30s
+go test ./internal/compiler -run='^$' -fuzz='^FuzzCompile$' -fuzztime=30s
+go test ./internal/compiler -run='^$' -fuzz='^FuzzCompilePipeline$' -fuzztime=30s
+go test ./internal/eval -run='^$' -fuzz='^FuzzCheckedArithmetic$' -fuzztime=30s
+go test ./internal/eval -run='^$' -fuzz='^FuzzCompareMixedNumbers$' -fuzztime=30s
+go test ./internal/executor -run='^$' -fuzz='^FuzzRun$' -fuzztime=30s
+go test ./internal/adapter/json -run='^$' -fuzz='^FuzzJSONSource$' -fuzztime=30s
+go test ./internal/adapter/json -run='^$' -fuzz='^FuzzJSONReaderChunks$' -fuzztime=30s
+go test ./internal/adapter/json -run='^$' -fuzz='^FuzzJSONNumericRoundTrip$' -fuzztime=30s
+```

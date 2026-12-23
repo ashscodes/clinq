@@ -1,0 +1,91 @@
+# Query language
+
+A query is a series of steps called stages. Join them with dots. Each stage works with the records it receives from the previous stage.
+
+```text
+where(age >= 18).select(name, age).take(2)
+```
+
+This query finds the first two adults and returns their names and ages. [Try it with a JSON array](cli.md#example-query).
+
+## Stages
+
+| Stage | What it does | Arguments |
+| --- | --- | --- |
+| `where(age >= 18)` | Keeps matching records | One expression that returns true or false |
+| `select(name, age)` | Keeps the fields you choose | One or more field paths with unique output names |
+| `take(2)` | Stops after two records | One non-negative whole number that fits in an `int64` |
+
+Order matters. Suppose Alice is 32, Bob is 16 and Charlie is 24, in that order.
+
+- `where(age >= 18).take(2)` returns Alice and Charlie.
+- `take(2).where(age >= 18)` checks only Alice and Bob, so it returns Alice.
+
+After `select(name)`, later stages can only see `name`. For nested fields, `select(address.city)` returns a field called `city`. Selecting both `home.city` and `work.city` fails because both would have the same name.
+
+Write the limit as digits, such as `take(2)`. Decimal numbers, exponents, field names and calculations such as `take(1 + 1)` are rejected. `take(0)` returns no records.
+
+## Expressions
+
+| Feature                 | Example                        |
+| ----------------------- | ------------------------------ |
+| Fields and nested paths | `name`, `address.city`         |
+| Numbers                 | `42`, `3.14`, `1.5e-2`         |
+| Strings                 | `"hello"`, `"café"`            |
+| Booleans and null       | `true`, `false`, `null`        |
+| Arithmetic              | `price * quantity`             |
+| Comparisons             | `age >= 18`                    |
+| Logical operators       | `active && verified`           |
+| Unary operators         | `!active`, `-balance`          |
+| Grouping                | `(price + tax) * quantity`     |
+| Nested calls            | `contains(lower(name), "abc")` |
+
+## When a field is missing
+
+Field names are case-sensitive. If a record contains `{"name":null}`, then `name == null` is true. If the record has no `name` field, looking it up raises an error. In a path like `address.city`, `address` must be an object.
+
+Clinq checks the right side of `&&` or `||` only when it needs that value to decide the result. For example, consider `age + 5 > 30 && active`.
+
+| Record | Result | Why |
+| --- | --- | --- |
+| `{"age": 26, "active": true}` | `true` | Both conditions pass. |
+| `{"age": 25}` | `false` | The first condition is false, so `&&` skips the lookup of `active`. |
+| `{"age": 26}` | Missing field error | The first condition is true, so the evaluator needs `active`. |
+
+## String functions
+
+| Built-in | Example | Result |
+| --- | --- | --- |
+| `len` counts Unicode code points | `len("café")` | `4` |
+| `contains` checks for a case-sensitive substring | `contains("Alice", "ali")` | `false` |
+| `lower` converts text to lowercase | `lower("ÉCOLE")` | `"école"` |
+
+## Numbers
+
+Whole numbers such as `42` use Go's `int64` type. Numbers with a decimal point or exponent, such as `42.0` or `1e3`, use `float64`.
+
+- Integer arithmetic fails if the result falls outside the `int64` range.
+- Division always returns a floating-point number. The remainder operator (`%`) requires two integers.
+- Floating-point calculations can round. If arithmetic requires converting an integer to a float, clinq checks that the conversion keeps the exact value.
+- Comparisons keep the full precision of integers, even when comparing them with floats.
+
+When writing JSON or JSONL, clinq keeps a decimal point or exponent on floats that represent whole numbers. Reading the output again preserves the difference between `42` and `42.0`, even inside nested objects and arrays.
+
+## Planned stages
+
+The following examples show planned features. They are not available yet.
+
+Find the ten oldest active adults and return their names and ages.
+
+```text
+where(active && age >= 18)
+.select(name, age)
+.orderByDescending(age)
+.take(10)
+```
+
+Count records whose nested address lists London as the city.
+
+```text
+where(address.city == "London").count()
+```

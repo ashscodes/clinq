@@ -1,0 +1,59 @@
+# How clinq runs a query
+
+The compiler prepares the query once. You can then run it against different sources of records.
+
+```text
+Query → Lexer → Parser → AST → Compiler → Plan
+                                           │
+                                           ▼
+Source ────────────────────────────────→ Executor → Output
+```
+
+## Preparing the query
+
+The lexer splits the query into tokens, such as field names, numbers and operators. The pipeline parser reads the stages and asks the expression parser to handle their arguments. Together they build an abstract syntax tree (AST) that describes how the parts of a query fit together.
+
+For example, the Pratt parser groups `age + 5 > 30 && active` according to operator precedence.
+
+```text
+&&
+├── >
+│   ├── +
+│   │   ├── age
+│   │   └── 5
+│   └── 30
+└── active
+```
+
+This tree shows that clinq adds 5 to the age before comparing the result with 30. It looks up `active` only if that comparison succeeds.
+
+The [compiler](../internal/compiler/pipeline.go) checks stage names, function names, argument counts and numeric limits before reading any input. It turns each expression into a reusable Go function. Field lookups and checks on record values happen as each record arrives.
+
+For example, `where(age >= 18).select(name, age).take(2)` becomes three steps in the [execution plan](../internal/core/plan.go). The first checks the age, the second builds a record containing just the chosen fields and the third limits the results. The order matches the query.
+
+## Processing records
+
+The [executor](../internal/executor/executor.go) processes records as they arrive. Each run has its own workers and counters, so concurrent runs can share a plan. Each stage waits until the next one is ready to receive a record. This keeps a fast source from building up a queue of records in the pipeline.
+
+When `take` reaches its limit, earlier stages stop and later stages finish processing the last record. This lets a query finish even when the source keeps producing records. Caller cancellation stops the whole run. The executor waits for all workers to exit before returning, so [sources and outputs](../internal/core/io.go) must cooperate with cancellation.
+
+See the [performance measurements](performance.md) for the cost of adding stages and selecting more fields.
+
+## Project structure
+
+| Package | Responsibility |
+| --- | --- |
+| [clinq](../clinq.go) | Public query API and record, source and output types |
+| [cmd/clinq](../cmd/clinq) | Command-line arguments, standard streams and signal handling |
+| [internal/adapter/json](../internal/adapter/json) | Streaming JSON and JSONL input, number normalisation and output framing |
+| [internal/ast](../internal/ast) | Expression, stage and pipeline nodes |
+| [internal/compiler](../internal/compiler) | Expression compilation, stage validation and query planning |
+| [internal/core](../internal/core) | Records, evaluators, compiled plans and I/O interfaces |
+| [internal/eval](../internal/eval) | Field lookup, operators and built-in functions |
+| [internal/executor](../internal/executor) | Streaming execution, cancellation, worker cleanup and runtime diagnostics |
+| [internal/lexer](../internal/lexer) | Splitting query text into tokens and tracking their locations |
+| [internal/parser](../internal/parser) | Shared token cursor and syntax errors |
+| [internal/parser/expression](../internal/parser/expression) | Pratt parsing and expression depth checks |
+| [internal/parser/pipeline](../internal/parser/pipeline) | Stage chains and argument lists |
+| [internal/token](../internal/token) | Token kinds, source positions and spans |
+| [sample](../sample) | Generates the HTTP request log used in the walkthrough |
