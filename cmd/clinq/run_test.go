@@ -161,6 +161,124 @@ func TestCLIExecutableSmoke(t *testing.T) {
 	}
 }
 
+func TestCLIFirstExitsWhileStdinRemainsOpen(t *testing.T) {
+	executable := buildCLI(t)
+
+	tests := []struct {
+		name  string
+		args  []string
+		input string
+	}{
+		{
+			name:  "JSON input and JSON output",
+			args:  []string{"first()"},
+			input: `[{"id":1},`,
+		},
+		{
+			name:  "JSON input and JSONL output",
+			args:  []string{"--output", "jsonl", "first()"},
+			input: `[{"id":1},`,
+		},
+		{
+			name:  "JSONL input and JSON output",
+			args:  []string{"first()"},
+			input: "{\"id\":1}\n",
+		},
+		{
+			name:  "JSONL input and JSONL output",
+			args:  []string{"--output", "jsonl", "first()"},
+			input: "{\"id\":1}\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			code, stdout, stderr := runCLIWithOpenStdin(
+				t,
+				executable,
+				tt.args,
+				tt.input)
+
+			if code != 0 {
+				t.Fatalf("got exit code %d, want 0; stderr: %s", code, stderr)
+			}
+
+			want := "{\"id\":1}\n"
+			if stdout != want {
+				t.Fatalf("got stdout %q, want %q", stdout, want)
+			}
+
+			if stderr != "" {
+				t.Fatalf("got stderr %q, want empty stderr", stderr)
+			}
+		})
+	}
+}
+
+func TestRunFirstLastLateInputFailure(t *testing.T) {
+	tests := []struct {
+		query      string
+		wantCode   int
+		wantStdout string
+	}{
+		{
+			query:      "first()",
+			wantStdout: "{\"id\":1}\n",
+		},
+		{
+			query:    "last()",
+			wantCode: 1,
+		},
+	}
+
+	outputs := []struct {
+		name string
+		args []string
+	}{
+		{name: "JSON"},
+		{
+			name: "JSONL",
+			args: []string{"--output", "jsonl"},
+		},
+	}
+
+	for _, tt := range tests {
+		for _, output := range outputs {
+			t.Run(tt.query+"/"+output.name, func(t *testing.T) {
+				args := append([]string{}, output.args...)
+				args = append(args, tt.query)
+
+				var stdout bytes.Buffer
+				var stderr bytes.Buffer
+
+				code := run(
+					t.Context(),
+					args,
+					strings.NewReader("{\"id\":1}\n{\"id\":\n"),
+					&stdout,
+					&stderr)
+
+				if code != tt.wantCode {
+					t.Fatalf("got exit code %d, want %d; stderr: %s",
+						code, tt.wantCode, stderr.String())
+				}
+
+				if stdout.String() != tt.wantStdout {
+					t.Fatalf("got stdout %q, want %q", stdout.String(), tt.wantStdout)
+				}
+
+				if tt.wantCode == 0 && stderr.Len() != 0 {
+					t.Fatalf("got stderr %q, want empty", stderr.String())
+				}
+
+				if tt.wantCode != 0 && !strings.Contains(stderr.String(), "input") {
+					t.Fatalf("got stderr %q, want input diagnostic", stderr.String())
+				}
+			})
+		}
+	}
+}
+
 func TestCLIInterruptsBlockedFullScan(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("os.Interrupt is not supported on Windows")
@@ -722,6 +840,91 @@ func TestRunEvaluationErrorIncludesStageAndRecord(t *testing.T) {
 	} {
 		if !strings.Contains(stderr.String(), want) {
 			t.Fatalf("got stderr %q, want it to contain %q", stderr.String(), want)
+		}
+	}
+}
+
+func TestRunFirstLastOutputFormats(t *testing.T) {
+	terminals := []struct {
+		query string
+		want  string
+	}{
+		{
+			query: "first()",
+			want:  "{\"id\":1}\n",
+		},
+		{
+			query: "last()",
+			want:  "{\"id\":2}\n",
+		},
+	}
+
+	inputs := []struct {
+		name  string
+		input string
+		empty bool
+	}{
+		{
+			name:  "JSON",
+			input: `[{"id":1},{"id":2}]`,
+		},
+		{
+			name:  "JSONL",
+			input: "{\"id\":1}\n{\"id\":2}\n",
+		},
+		{
+			name:  "empty",
+			empty: true,
+		},
+	}
+
+	outputs := []struct {
+		name string
+		args []string
+	}{
+		{name: "JSON"},
+		{
+			name: "JSONL",
+			args: []string{"--output", "jsonl"},
+		},
+	}
+
+	for _, terminal := range terminals {
+		for _, input := range inputs {
+			for _, output := range outputs {
+				name := terminal.query + "/" + input.name + "/" + output.name
+				t.Run(name, func(t *testing.T) {
+					args := append([]string{}, output.args...)
+					args = append(args, terminal.query)
+
+					want := terminal.want
+					if input.empty {
+						want = "null\n"
+					}
+
+					var stdout bytes.Buffer
+					var stderr bytes.Buffer
+
+					code := run(
+						t.Context(),
+						args,
+						strings.NewReader(input.input),
+						&stdout,
+						&stderr)
+
+					if code != 0 {
+						t.Fatalf("got exit code %d, want 0; stderr: %s", code, stderr.String())
+					}
+
+					if stdout.String() != want {
+						t.Fatalf("got stdout %q, want %q", stdout.String(), want)
+					}
+
+					if stderr.Len() != 0 {
+						t.Fatalf("got stderr %q, want empty", stderr.String())
+					}
+				})
+			}
 		}
 	}
 }

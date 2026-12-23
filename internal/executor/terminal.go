@@ -37,6 +37,50 @@ func consumeCount(
 	}
 }
 
+// consumeFirst returns the first record received from the stream without
+// waiting for the remaining input.
+//
+// An empty stream returns nil.
+func consumeFirst(ctx context.Context, input stream) (any, error) {
+	result, open, err := receive(ctx, input.events)
+	if err != nil {
+		return nil, err
+	}
+
+	if !open {
+		return nil, nil
+	}
+
+	if result.err != nil {
+		return nil, result.err
+	}
+	return result.item, nil
+}
+
+// consumeLast reads the entire stream, retaining only the most recent record.
+// An upstream error prevents a result from being returned.
+//
+// An empty stream returns nil.
+func consumeLast(ctx context.Context, input stream) (any, error) {
+	var last any
+
+	for {
+		result, open, err := receive(ctx, input.events)
+		if err != nil {
+			return nil, err
+		}
+
+		if !open {
+			return last, nil
+		}
+
+		if result.err != nil {
+			return nil, result.err
+		}
+		last = result.item
+	}
+}
+
 // incrementCount increases the record count by one and returns an error if the
 // result would exceed the maximum int64 value.
 func incrementCount(count int64) (int64, error) {

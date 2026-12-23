@@ -39,18 +39,24 @@ When `take` reaches its limit, earlier stages stop and later stages finish proce
 
 See the [performance measurements](performance.md) for the cost of adding stages and selecting more fields.
 
-## Returning a count
+## Returning a single value
 
-The compiler keeps `count()` separate from the steps that pass records along. This final operation is called a terminal. For `count()` alone, the executor counts records directly from the source. For `where(active).count()`, it counts only the records that pass the filter. Either way, it keeps a running total without storing the records.
+The compiler treats `count()`, `first()` and `last()` as terminal operations. Each finishes the query with one value. Used alone, they read directly from the source. After a stage such as `where(active)`, they see only the matching records.
+
+- `count()` keeps a running total and returns zero for empty input.
+- `first()` stops earlier stages as soon as it receives a record. The executor keeps the output open so it can write that record.
+- `last()` keeps just the most recent record until its input ends. For example, `take(2).last()` can finish as soon as the second record arrives.
 
 In Go, `query.ResultKind()` tells you what your output will receive before you run the query.
 
 | Result kind | What happens after `Begin` on a successful run |
 | --- | --- |
 | `clinq.Records` | The executor calls `WriteItem` for each record as it arrives. |
-| `clinq.Value` | The executor waits for all workers to finish, then calls `WriteValue` once with the `int64` count. |
+| `clinq.Value` | The executor waits for all workers to finish, then calls `WriteValue` once. |
 
-Both paths finish with `End` on success. If a source or stage fails while counting, the executor returns the error without writing a partial count.
+For `count()`, the value is an `int64`. For `first()` and `last()`, it is a `clinq.Item` or `nil` if no records reach that stage.
+
+Both paths finish with `End` on success. If a terminal encounters an error while reading records, the executor skips both `WriteValue` and `End`.
 
 ## Project structure
 

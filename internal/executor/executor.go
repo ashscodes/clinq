@@ -96,6 +96,12 @@ func Run(ctx context.Context, plan *core.Plan, src core.Source, out core.Output)
 				value = count
 			}
 
+		case core.First:
+			value, runErr = consumeFirst(runCtx, current)
+
+		case core.Last:
+			value, runErr = consumeLast(runCtx, current)
+
 		default:
 			runErr = fmt.Errorf("unsupported terminal kind %v", terminal.Kind)
 		}
@@ -210,6 +216,11 @@ func validatePlan(plan *core.Plan) ([]core.Step, error) {
 		case core.Count:
 			if terminal.Key != nil {
 				return nil, errors.New("count terminal must not have a key")
+			}
+
+		case core.First, core.Last:
+			if terminal.Key != nil {
+				return nil, errors.New("first and last terminals must not have a key")
 			}
 
 		default:

@@ -23,6 +23,10 @@ func FuzzCompilePipeline(f *testing.F) {
 		"count()",
 		"where(",
 		"skip((2)).take(1)",
+		"first()",
+		"skip(1).last()",
+		"first().last()",
+		"last(1)",
 	}
 
 	for _, seed := range seeds {
@@ -86,7 +90,20 @@ func FuzzCompilePipeline(f *testing.F) {
 		}
 
 		last := tree.Stages[len(tree.Stages)-1]
-		wantTerminal := last.Name.Lexeme == "count"
+		wantTerminal := true
+		var wantTerminalKind core.TerminalKind
+
+		switch last.Name.Lexeme {
+		case "count":
+			wantTerminalKind = core.Count
+		case "first":
+			wantTerminalKind = core.First
+		case "last":
+			wantTerminalKind = core.Last
+		default:
+			wantTerminal = false
+		}
+
 		wantKind := core.Records
 		wantSteps := len(tree.Stages)
 
@@ -107,10 +124,10 @@ func FuzzCompilePipeline(f *testing.F) {
 
 			if wantTerminal {
 				if len(last.Args) != 0 ||
-					terminal.Kind != core.Count ||
+					terminal.Kind != wantTerminalKind ||
 					terminal.Key != nil ||
 					terminal.Span != last.Range {
-					t.Fatalf("invalid count terminal: %+v", terminal)
+					t.Fatalf("invalid terminal: %+v", terminal)
 				}
 			}
 		}
@@ -525,6 +542,125 @@ func TestCompilePipelineErrorContext(t *testing.T) {
 
 	if errors.Unwrap(err) == nil {
 		t.Fatal("expected an underlying cause")
+	}
+}
+
+func TestCompilePipelineFirstLast(t *testing.T) {
+	tests := []struct {
+		query     string
+		wantKind  core.TerminalKind
+		wantSteps []core.StepKind
+	}{
+		{
+			query:    "first()",
+			wantKind: core.First,
+		},
+		{
+			query:    "last()",
+			wantKind: core.Last,
+		},
+		{
+			query:     "skip(1).first()",
+			wantKind:  core.First,
+			wantSteps: []core.StepKind{core.Offset},
+		},
+		{
+			query:     "take(2).last()",
+			wantKind:  core.Last,
+			wantSteps: []core.StepKind{core.Limit},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			tree := parsePipeline(t, tt.query)
+			plan, err := CompilePipeline(tree)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if plan.ResultKind() != core.Value {
+				t.Fatalf("got result kind %v, want Value", plan.ResultKind())
+			}
+
+			steps := plan.Steps()
+			if len(steps) != len(tt.wantSteps) {
+				t.Fatalf("got %d steps, want %d", len(steps), len(tt.wantSteps))
+			}
+
+			for i, kind := range tt.wantSteps {
+				if steps[i].Kind != kind {
+					t.Fatalf("step %d: got %v, want %v", i+1, steps[i].Kind, kind)
+				}
+			}
+
+			terminal, ok := plan.Terminal()
+			if !ok {
+				t.Fatal("terminal missing")
+			}
+
+			last := tree.Stages[len(tree.Stages)-1]
+			if terminal.Kind != tt.wantKind || terminal.Key != nil || terminal.Span != last.Range {
+				t.Fatalf("unexpected terminal: %+v", terminal)
+			}
+		})
+	}
+}
+
+func TestCompilePipelineFirstLastErrors(t *testing.T) {
+	tests := []struct {
+		query     string
+		wantCause string
+		stage     int
+	}{
+		{
+			query:     "first(1)",
+			wantCause: "first requires no arguments",
+		},
+		{
+			query:     "last(1, 2)",
+			wantCause: "last requires no arguments",
+		},
+		{
+			query:     "first().last()",
+			wantCause: "terminal must be last",
+		},
+		{
+			query:     "last().take(1)",
+			wantCause: "terminal must be last",
+		},
+		{
+			query:     "where(true).first().skip(1)",
+			wantCause: "terminal must be last",
+			stage:     1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			tree := parsePipeline(t, tt.query)
+			plan, err := CompilePipeline(tree)
+
+			if plan != nil {
+				t.Fatal("expected no plan on error")
+			}
+
+			var compileErr *Error
+			if !errors.As(err, &compileErr) {
+				t.Fatalf("got error %v, want *Error", err)
+			}
+
+			stage := tree.Stages[tt.stage]
+			if compileErr.Stage != stage.Name.Lexeme ||
+				compileErr.StageIndex != tt.stage+1 ||
+				compileErr.Span != stage.Name.Span {
+				t.Fatalf("unexpected error context: %+v", compileErr)
+			}
+
+			if !strings.Contains(compileErr.Cause.Error(), tt.wantCause) {
+				t.Fatalf("got cause %q, want %q", compileErr.Cause, tt.wantCause)
+			}
+		})
 	}
 }
 

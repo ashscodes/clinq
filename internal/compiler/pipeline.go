@@ -27,7 +27,8 @@ func CompilePipeline(tree *ast.Pipeline) (*core.Plan, error) {
 	steps := make([]core.Step, 0, len(tree.Stages))
 
 	for i, stage := range tree.Stages {
-		if stage.Name.Lexeme == "count" {
+		kind, hasTerminal := terminalKind(stage.Name.Lexeme)
+		if hasTerminal {
 			if i != len(tree.Stages)-1 {
 				return nil, &Error{
 					Cause:      errors.New("terminal must be last"),
@@ -39,7 +40,7 @@ func CompilePipeline(tree *ast.Pipeline) (*core.Plan, error) {
 
 			if len(stage.Args) != 0 {
 				return nil, &Error{
-					Cause:      errors.New("count requires no arguments"),
+					Cause:      fmt.Errorf("%s requires no arguments", stage.Name.Lexeme),
 					Span:       stage.Name.Span,
 					Stage:      stage.Name.Lexeme,
 					StageIndex: i + 1,
@@ -47,7 +48,7 @@ func CompilePipeline(tree *ast.Pipeline) (*core.Plan, error) {
 			}
 
 			terminal := core.Terminal{
-				Kind: core.Count,
+				Kind: kind,
 				Span: stage.Range,
 			}
 			return core.NewTerminalPlan(steps, terminal), nil
@@ -152,9 +153,7 @@ func compileStage(stage ast.Stage) (core.Step, error) {
 	case "where":
 		return compileWhere(stage)
 
-	case "first",
-		"last",
-		"max",
+	case "max",
 		"maxBy",
 		"min",
 		"minBy",
@@ -251,6 +250,23 @@ func compileWhere(stage ast.Stage) (core.Step, error) {
 		Predicate: predicate,
 		Span:      stage.Range,
 	}, nil
+}
+
+// terminalKind identifies a supported terminal operation by name.
+func terminalKind(name string) (core.TerminalKind, bool) {
+	switch name {
+	case "count":
+		return core.Count, true
+
+	case "first":
+		return core.First, true
+
+	case "last":
+		return core.Last, true
+
+	default:
+		return 0, false
+	}
 }
 
 // unwrapGroups removes surrounding parentheses from an expression so that its

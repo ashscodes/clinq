@@ -52,6 +52,25 @@ Both `--output json` and `--output jsonl` print `3` followed by a newline. An em
 
 The CLI waits until it has counted every record it needs. If reading or evaluating a record fails, it prints no count. A limit such as `take(2).count()` lets the query finish as soon as two records arrive.
 
+## First and last matches
+
+Use `users.json` to find the first and last adults in the file.
+
+```sh
+./dist/clinq 'where(age >= 18).select(name).first()' < users.json
+./dist/clinq 'where(age >= 18).select(name).last()' < users.json
+```
+
+The first command prints `{"name":"Alice"}` and the second prints `{"name":"Dana"}`. Both output formats write a single JSON value followed by a newline.
+
+With the default JSON output, you can see the difference between keeping a stream of records and asking for one value.
+
+| Query | With `users.json` | With empty input |
+| --- | --- | --- |
+| `select(name).take(1)` | `[{"name":"Alice"}]` | `[]` |
+| `select(name).first()` | `{"name":"Alice"}` | `null` |
+| `select(name).last()` | `{"name":"Dana"}` | `null` |
+
 ## Input and output
 
 The CLI skips leading whitespace and looks at the first character. A `[` starts an array of objects. A `{` starts JSON Lines (JSONL), where each non-blank line must contain one complete object. Empty or whitespace-only input produces zero records.
@@ -61,7 +80,7 @@ The CLI skips leading whitespace and looks at the first character. A `[` starts 
 | `--output json` (default) | One JSON array followed by a newline | `[]` followed by a newline |
 | `--output jsonl` | One JSON object per line, including a final newline | No output |
 
-The CLI compiles the query before reading input. When clinq reads a whole JSON array, it checks that only whitespace follows the closing bracket. A query that stops early with `take` can leave later records unvalidated.
+The CLI compiles the query before reading input. When clinq reads a whole JSON array, it checks that only whitespace follows the closing bracket. A query that stops early with `take` or `first()` can leave later records unchecked. For example, if the first record is valid but the second is malformed, `first()` succeeds. On the same input, `last()` reports an error and writes no result.
 
 ## Errors and exit codes
 

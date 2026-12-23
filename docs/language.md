@@ -17,6 +17,8 @@ This query finds the first two adults and returns their names and ages. [Try it 
 | `skip(2)` | Skips the first two records and passes on the rest in order | One non-negative whole number that fits in an `int64` |
 | `take(2)` | Stops after two records | One non-negative whole number that fits in an `int64` |
 | `count()` | Returns the number of records that reach this stage | No arguments. Must be last. |
+| `first()` | Returns the first record it receives, or `null` if there are none | No arguments. Must be last. |
+| `last()` | Returns the last record it receives, or `null` if there are none | No arguments. Must be last. |
 
 Order matters. Suppose Alice is 32, Bob is 16 and Charlie is 24, in that order.
 
@@ -30,6 +32,19 @@ After `select(name)`, later stages can only see `name`. For nested fields, `sele
 For both `skip` and `take`, write the count as digits. Decimal numbers, exponents, field names and calculations such as `skip(1 + 1)` are rejected.
 
 `skip(0)` passes every record through, while `take(0)` returns no records. If you skip more records than are available, the result is empty.
+
+## Choosing the first or last record
+
+Use `first()` or `last()` on its own or at the end of a query. Both use the order in which records arrive. With Alice, Bob and Charlie in the same order as above, Charlie is the last adult even though Alice is older.
+
+| Query | Result |
+| --- | --- |
+| `where(age >= 18).select(name).first()` | `{"name":"Alice"}` |
+| `where(age >= 18).select(name).last()` | `{"name":"Charlie"}` |
+| `take(2).select(name).last()` | `{"name":"Bob"}` |
+| `where(age >= 65).first()` | `null` |
+
+Use `take(1)` if you want to keep working with the result. For example, `take(1).select(name)` is valid. With `first()`, put the selection first, as in `select(name).first()`.
 
 ## Counting records
 
