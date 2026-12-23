@@ -78,6 +78,28 @@ func BenchmarkOutputWriteItem(b *testing.B) {
 				},
 			},
 		},
+		{
+			name: "price-only",
+			item: core.Item{
+				"id":     int64(123),
+				"price":  float64(18.95),
+				"active": true,
+			},
+		},
+		{
+			name: "fractional-only-nested",
+			item: core.Item{
+				"id": float64(1.25),
+				"profile": map[string]any{
+					"scores": []any{
+						float64(1.5),
+						map[string]any{
+							"recent": []any{float64(2.5), float64(3.75)},
+						},
+					},
+				},
+			},
+		},
 	}
 
 	for _, tt := range items {
@@ -115,6 +137,7 @@ func FuzzJSONNumericRoundTrip(f *testing.F) {
 	f.Add(int64(-1<<63), math.Float64bits(math.Copysign(0, -1)))
 	f.Add(int64(1<<63-1), math.Float64bits(math.SmallestNonzeroFloat64))
 	f.Add(int64(0), math.Float64bits(math.MaxFloat64))
+	f.Add(int64(123), math.Float64bits(18.95))
 
 	f.Fuzz(func(t *testing.T, integer int64, floatBits uint64) {
 		floatValue := math.Float64frombits(floatBits)

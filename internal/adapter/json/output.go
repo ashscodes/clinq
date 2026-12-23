@@ -124,7 +124,7 @@ func (o *output) WriteItem(ctx context.Context, item core.Item) error {
 		depth = 1
 	}
 
-	containsFloat, err := containsJSONFloat(item, depth)
+	containsFloat, err := requiresJSONPreparation(item, depth)
 	if err != nil {
 		return fmt.Errorf("marshal JSON record: %w", err)
 	}
@@ -187,50 +187,6 @@ func NewOutput(writer io.Writer, format OutputFormat) core.Output {
 	}
 }
 
-func containsJSONFloat(value any, depth int) (bool, error) {
-	if depth > maxJSONOutputDepth {
-		return false, errors.New("JSON value exceeds maximum nesting depth")
-	}
-
-	switch value := value.(type) {
-	case float64:
-		return true, nil
-
-	case core.Item:
-		if value == nil {
-			return false, nil
-		}
-		return containsJSONFloatMap(map[string]any(value), depth)
-
-	case map[string]any:
-		return containsJSONFloatMap(value, depth)
-
-	case []any:
-		if value == nil {
-			return false, nil
-		}
-
-		depth++
-
-		if depth > maxJSONOutputDepth {
-			return false, errors.New("JSON value exceeds maximum nesting depth")
-		}
-
-		found := false
-		for _, child := range value {
-			containsFloat, err := containsJSONFloat(child, depth)
-			if err != nil {
-				return false, err
-			}
-			found = found || containsFloat
-		}
-		return found, nil
-
-	default:
-		return false, nil
-	}
-}
-
 func containsJSONFloatMap(value map[string]any, depth int) (bool, error) {
 	if value == nil {
 		return false, nil
@@ -244,7 +200,7 @@ func containsJSONFloatMap(value map[string]any, depth int) (bool, error) {
 
 	found := false
 	for _, child := range value {
-		containsFloat, err := containsJSONFloat(child, depth)
+		containsFloat, err := requiresJSONPreparation(child, depth)
 		if err != nil {
 			return false, err
 		}
@@ -288,7 +244,7 @@ func prepareJSONOutputMap(value map[string]any) (map[string]any, bool, error) {
 func prepareJSONOutputValue(value any) (any, bool, error) {
 	switch value := value.(type) {
 	case float64:
-		if math.IsNaN(value) || math.IsInf(value, 0) {
+		if !requiresJSONFloatPreparation(value) {
 			return value, false, nil
 		}
 
@@ -332,6 +288,57 @@ func prepareJSONOutputValue(value any) (any, bool, error) {
 
 	default:
 		return value, false, nil
+	}
+}
+
+func requiresJSONFloatPreparation(value float64) bool {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return false
+	}
+	return math.Trunc(value) == value
+}
+
+func requiresJSONPreparation(value any, depth int) (bool, error) {
+	if depth > maxJSONOutputDepth {
+		return false, errors.New("JSON value exceeds maximum nesting depth")
+	}
+
+	switch value := value.(type) {
+	case float64:
+		return requiresJSONFloatPreparation(value), nil
+
+	case core.Item:
+		if value == nil {
+			return false, nil
+		}
+		return containsJSONFloatMap(map[string]any(value), depth)
+
+	case map[string]any:
+		return containsJSONFloatMap(value, depth)
+
+	case []any:
+		if value == nil {
+			return false, nil
+		}
+
+		depth++
+
+		if depth > maxJSONOutputDepth {
+			return false, errors.New("JSON value exceeds maximum nesting depth")
+		}
+
+		found := false
+		for _, child := range value {
+			containsFloat, err := requiresJSONPreparation(child, depth)
+			if err != nil {
+				return false, err
+			}
+			found = found || containsFloat
+		}
+		return found, nil
+
+	default:
+		return false, nil
 	}
 }
 
