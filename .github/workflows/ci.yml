@@ -11,8 +11,12 @@ permissions:
 
 jobs:
   test:
-    name: Build and test
-    runs-on: ubuntu-latest
+    name: Build and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     timeout-minutes: 10
 
     steps:
@@ -26,6 +30,7 @@ jobs:
           cache: false
 
       - name: Check formatting
+        if: runner.os == 'Linux'
         run: |
           files=$(gofmt -l .)
           if [ -n "$files" ]; then
@@ -35,10 +40,15 @@ jobs:
           fi
 
       - name: Vet
+        if: runner.os == 'Linux'
         run: go vet ./...
 
       - name: Build
         run: go build ./...
 
-      - name: Test
-        run: go test -race -cover ./...
+      - name: Native tests
+        run: go test ./... -count=1 -timeout=2m
+
+      - name: Race and coverage
+        if: runner.os == 'Linux'
+        run: go test -race -cover ./... -count=1 -timeout=2m
