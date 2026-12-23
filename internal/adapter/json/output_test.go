@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	stdjson "encoding/json"
+
 	"github.com/ashscodes/clinq/internal/core"
 )
 
@@ -690,22 +692,364 @@ func TestOutputReturnsShortWrite(t *testing.T) {
 	}
 }
 
-func TestOutputWriteValueIsUnsupported(t *testing.T) {
-	var buffer bytes.Buffer
-	out := NewOutput(&buffer, JSON)
+func TestOutputValueChecksCancellation(t *testing.T) {
+	for _, format := range []OutputFormat{JSON, JSONL} {
+		t.Run(outputFormatName(format), func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 
-	err := out.WriteValue(t.Context(), "value")
-	if err == nil {
-		t.Fatal("expected unsupported-operation error")
+			var buffer bytes.Buffer
+			out := NewOutput(&buffer, format)
+
+			err := out.Begin(ctx, core.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			cancel()
+
+			err = out.WriteValue(ctx, int64(1))
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("got error %v, want context.Canceled", err)
+			}
+
+			if buffer.Len() != 0 {
+				t.Fatalf("got output %q, want no bytes", buffer.String())
+			}
+		})
+	}
+}
+
+func TestOutputValueFraming(t *testing.T) {
+	tests := []struct {
+		name  string
+		value any
+		want  string
+	}{
+		{
+			name:  "null",
+			value: nil,
+			want:  "null\n",
+		},
+		{
+			name:  "count",
+			value: int64(0),
+			want:  "0\n",
+		},
+		{
+			name:  "string",
+			value: "Alice",
+			want:  "\"Alice\"\n",
+		},
+		{
+			name:  "integral float",
+			value: float64(2),
+			want:  "2.0\n",
+		},
+		{
+			name:  "record",
+			value: core.Item{"id": int64(1)},
+			want:  "{\"id\":1}\n",
+		},
+		{
+			name:  "nested floats",
+			value: core.Item{"numbers": []any{float64(2), float64(1.25)}},
+			want:  "{\"numbers\":[2.0,1.25]}\n",
+		},
 	}
 
-	if !strings.Contains(err.Error(), "does not support value results") {
-		t.Fatalf("got error %v, want unsupported value-results error", err)
+	for _, format := range []OutputFormat{JSON, JSONL} {
+		t.Run(outputFormatName(format), func(t *testing.T) {
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					var buffer bytes.Buffer
+					out := NewOutput(&buffer, format)
+					ctx := t.Context()
+
+					err := out.Begin(ctx, core.Value)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					if buffer.Len() != 0 {
+						t.Fatalf("Begin wrote %q, want no bytes", buffer.String())
+					}
+
+					err = out.WriteValue(ctx, tt.value)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					got := buffer.String()
+					if got != tt.want {
+						t.Fatalf("after WriteValue: got %q, want %q", got, tt.want)
+					}
+
+					err = out.End(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					got = buffer.String()
+					if got != tt.want {
+						t.Fatalf("after End: got %q, want %q", got, tt.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestOutputValueMarshalFailureDoesNotWrite(t *testing.T) {
+	tests := []struct {
+		name  string
+		value any
+	}{
+		{
+			name:  "NaN",
+			value: math.NaN(),
+		},
+		{
+			name:  "positive infinity",
+			value: math.Inf(1),
+		},
+		{
+			name:  "negative infinity",
+			value: math.Inf(-1),
+		},
+		{
+			name:  "nested NaN",
+			value: core.Item{"value": math.NaN()},
+		},
+		{
+			name:  "unsupported value",
+			value: make(chan int),
+		},
+	}
+
+	for _, format := range []OutputFormat{JSON, JSONL} {
+		t.Run(outputFormatName(format), func(t *testing.T) {
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					var buffer bytes.Buffer
+					out := NewOutput(&buffer, format)
+
+					err := out.Begin(t.Context(), core.Value)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					err = out.WriteValue(t.Context(), tt.value)
+					if err == nil {
+						t.Fatal("expected marshal error")
+					}
+
+					if buffer.Len() != 0 {
+						t.Fatalf("got output %q, want no bytes", buffer.String())
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestOutputValueNestingDepth(t *testing.T) {
+	tests := []struct {
+		name       string
+		arrayDepth int
+		leaf       any
+	}{
+		{
+			name:       "scalar leaf",
+			arrayDepth: maxJSONOutputDepth,
+			leaf:       float64(1),
+		},
+		{
+			name:       "empty container leaf",
+			arrayDepth: maxJSONOutputDepth - 1,
+			leaf:       []any{},
+		},
+	}
+
+	wrap := func(depth int, leaf any) any {
+		value := leaf
+		for range depth {
+			value = []any{value}
+		}
+		return value
+	}
+
+	for _, format := range []OutputFormat{JSON, JSONL} {
+		t.Run(outputFormatName(format), func(t *testing.T) {
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					var buffer bytes.Buffer
+					out := NewOutput(&buffer, format)
+
+					err := out.Begin(t.Context(), core.Value)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					err = out.WriteValue(t.Context(), wrap(tt.arrayDepth, tt.leaf))
+					if err != nil {
+						t.Fatalf("writing maximum-depth value: %v", err)
+					}
+
+					err = out.End(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					decoder := stdjson.NewDecoder(bytes.NewReader(buffer.Bytes()))
+					decoder.UseNumber()
+
+					var decoded any
+					err = decoder.Decode(&decoded)
+					if err != nil {
+						t.Fatalf("reading maximum-depth value: %v", err)
+					}
+
+					normalized, err := normalizeJSONValue(decoded)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					assertNestedArrayOutputLeaf(
+						t,
+						core.Item{"value": normalized},
+						tt.arrayDepth,
+						tt.leaf)
+
+					var rejected bytes.Buffer
+					tooDeep := NewOutput(&rejected, format)
+
+					err = tooDeep.Begin(t.Context(), core.Value)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					err = tooDeep.WriteValue(t.Context(), wrap(tt.arrayDepth+1, tt.leaf))
+					if err == nil || !strings.Contains(err.Error(), "maximum nesting depth") {
+						t.Fatalf("got error %v, want maximum nesting depth error", err)
+					}
+
+					if rejected.Len() != 0 {
+						t.Fatalf("rejected value wrote %q", rejected.String())
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestOutputValuePreservesNestedNumbers(t *testing.T) {
+	for _, format := range []OutputFormat{JSON, JSONL} {
+		t.Run(outputFormatName(format), func(t *testing.T) {
+			record := canonicalNumberOutputRecord()
+			want := canonicalNumberOutputRecord()
+
+			var buffer bytes.Buffer
+			out := NewOutput(&buffer, format)
+
+			err := out.Begin(t.Context(), core.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = out.WriteValue(t.Context(), record)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = out.End(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			decoder := stdjson.NewDecoder(bytes.NewReader(buffer.Bytes()))
+			decoder.UseNumber()
+
+			var decoded any
+			err = decoder.Decode(&decoded)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			normalized, err := normalizeJSONValue(decoded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertOutputJSONValueEqual(t, "output", normalized, want)
+			assertOutputJSONValueEqual(t, "original", record, want)
+		})
+	}
+}
+
+func TestOutputValueWriterErrors(t *testing.T) {
+	cause := errors.New("injected write failure")
+
+	tests := []struct {
+		name      string
+		newWriter func() io.Writer
+		want      error
+	}{
+		{
+			name: "writer failure",
+			newWriter: func() io.Writer {
+				return &failingWriter{err: cause, failAt: 1}
+			},
+			want: cause,
+		},
+		{
+			name: "short write",
+			newWriter: func() io.Writer {
+				return shortWriter{}
+			},
+			want: io.ErrShortWrite,
+		},
+	}
+
+	for _, format := range []OutputFormat{JSON, JSONL} {
+		t.Run(outputFormatName(format), func(t *testing.T) {
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					out := NewOutput(tt.newWriter(), format)
+
+					err := out.Begin(t.Context(), core.Value)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					err = out.WriteValue(t.Context(), int64(1))
+					if !errors.Is(err, tt.want) {
+						t.Fatalf("got error %v, want %v", err, tt.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestOutputWriteValueRequiresValueMode(t *testing.T) {
+	var buffer bytes.Buffer
+	out := NewOutput(&buffer, JSON)
+	ctx := t.Context()
+
+	err := out.Begin(ctx, core.Records)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	before := buffer.String()
+	err = out.WriteValue(ctx, "value")
+	if err == nil {
+		t.Fatal("expected value-mode error")
 	}
 
 	got := buffer.String()
-	if got != "" {
-		t.Fatalf("WriteValue wrote %q, want no output", got)
+	if got != before {
+		t.Fatalf("output changed: got %q, want %q", got, before)
 	}
 }
 

@@ -2,7 +2,6 @@ package json
 
 import (
 	"context"
-	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +9,8 @@ import (
 	"math"
 	"strconv"
 	"strings"
+
+	stdjson "encoding/json"
 
 	"github.com/ashscodes/clinq/internal/core"
 )
@@ -33,12 +34,15 @@ const maxJSONOutputDepth = 10000
 // format.
 type output struct {
 	format    OutputFormat
+	kind      core.ResultKind
 	writer    io.Writer
 	wroteItem bool // Indicates whether a record has already been written.
 }
 
-// Begin prepares the output for a new sequence of records. JSON output starts
-// with an opening bracket. JSON Lines requires no opening delimiter.
+// Begin prepares the output for the specified result kind.
+//
+// JSON record streams start with an opening bracket. JSON Lines and
+// single-value results require no opening delimiter.
 func (o *output) Begin(ctx context.Context, kind core.ResultKind) error {
 	if o == nil {
 		return errors.New("JSON output is nil")
@@ -56,7 +60,7 @@ func (o *output) Begin(ctx context.Context, kind core.ResultKind) error {
 		return errors.New("unknown JSON output format")
 	}
 
-	if kind != core.Records {
+	if kind != core.Records && kind != core.Value {
 		return errors.New("unsupported result kind for JSON output")
 	}
 
@@ -65,6 +69,11 @@ func (o *output) Begin(ctx context.Context, kind core.ResultKind) error {
 	err := ctx.Err()
 	if err != nil {
 		return err
+	}
+
+	o.kind = kind
+	if kind == core.Value {
+		return nil
 	}
 
 	switch o.format {
@@ -80,8 +89,10 @@ func (o *output) Begin(ctx context.Context, kind core.ResultKind) error {
 	}
 }
 
-// End completes the output by closing the JSON array and writing a trailing
-// newline. JSON Lines requires no additional output.
+// End completes a JSON record stream by writing the closing bracket and a
+// trailing newline.
+//
+// JSON Lines and single-value results require no additional output.
 func (o *output) End(ctx context.Context) error {
 	if o == nil {
 		return errors.New("JSON output is nil")
@@ -98,6 +109,10 @@ func (o *output) End(ctx context.Context) error {
 	err := ctx.Err()
 	if err != nil {
 		return err
+	}
+
+	if o.kind == core.Value {
+		return nil
 	}
 
 	switch o.format {
@@ -136,6 +151,10 @@ func (o *output) WriteItem(ctx context.Context, item core.Item) error {
 	err := ctx.Err()
 	if err != nil {
 		return err
+	}
+
+	if o.kind != core.Records {
+		return errors.New("JSON output is not in record mode")
 	}
 
 	// The enclosing JSON array contributes one level of nesting. JSON Lines
@@ -188,10 +207,41 @@ func (o *output) WriteItem(ctx context.Context, item core.Item) error {
 	return nil
 }
 
-// WriteValue returns an error because single-value results are not currently
-// supported.
+// WriteValue encodes a single result as JSON followed by a newline. Both JSON
+// and JSON Lines use the same format for single-value results.
 func (o *output) WriteValue(ctx context.Context, value any) error {
-	return errors.New("JSON output does not support value results")
+	if o == nil {
+		return errors.New("JSON output is nil")
+	}
+
+	if ctx == nil {
+		return errors.New("context is nil")
+	}
+
+	if o.writer == nil {
+		return errors.New("JSON writer is nil")
+	}
+
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	if o.kind != core.Value {
+		return errors.New("JSON output is not in value mode")
+	}
+
+	prepared, _, err := prepareJSONOutputValue(value, 0)
+	if err != nil {
+		return fmt.Errorf("marshal JSON value: %w", err)
+	}
+
+	data, err := stdjson.Marshal(prepared)
+	if err != nil {
+		return fmt.Errorf("marshal JSON value: %w", err)
+	}
+
+	return writeBytes(o.writer, append(data, '\n'))
 }
 
 // NewOutput creates an output that writes records to writer using the supplied

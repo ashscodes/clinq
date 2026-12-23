@@ -28,8 +28,13 @@ import (
 	"github.com/ashscodes/clinq/internal/parser/pipeline"
 )
 
-// Records identifies queries that produce zero or more records.
-const Records = core.Records
+const (
+	// Records identifies queries that produce zero or more records.
+	Records = core.Records
+
+	// Value identifies queries that produce one value.
+	Value = core.Value
+)
 
 // Item represents a single record containing named values. An Item must be
 // non-nil.
@@ -44,8 +49,11 @@ type Item = core.Item
 
 // Output receives the results of a query.
 //
-// The executor calls Begin before writing results, followed by WriteItem for
-// each resulting record. End is called only after successful processing.
+// The executor calls Begin before writing results. Record queries call
+// WriteItem for each record, while value queries call WriteValue exactly once
+// on success.
+//
+// End is called only after successful processing.
 //
 // Methods are called sequentially within each execution. Records may be
 // retained but must remain read-only.
@@ -79,9 +87,12 @@ type Query struct {
 	plan *core.Plan
 }
 
-// ResultKind reports the form of output produced by the query. It can be called
-// before execution to determine how results should be handled.
+// ResultKind reports the form of output produced by the query. A nil or
+// uninitialised query returns the reserved zero kind.
 func (q *Query) ResultKind() ResultKind {
+	if q == nil || q.plan == nil {
+		return 0
+	}
 	return q.plan.ResultKind()
 }
 

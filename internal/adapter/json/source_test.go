@@ -3,7 +3,6 @@ package json
 import (
 	"bytes"
 	"context"
-	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	stdjson "encoding/json"
 
 	"github.com/ashscodes/clinq/internal/core"
 )

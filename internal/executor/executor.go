@@ -46,6 +46,8 @@ func Run(ctx context.Context, plan *core.Plan, src core.Source, out core.Output)
 		return err
 	}
 
+	terminal, hasTerminal := plan.Terminal()
+
 	// Give this execution its own cancellation context so that workers can be
 	// stopped without cancelling the caller's context.
 	runCtx, cancel := context.WithCancel(ctx)
@@ -83,27 +85,42 @@ func Run(ctx context.Context, plan *core.Plan, src core.Source, out core.Output)
 	}
 
 	var runErr error
+	var value any
 
-	for {
-		result, open, err := receive(runCtx, current.events)
-		if err != nil {
-			runErr = err
-			break
+	if hasTerminal {
+		switch terminal.Kind {
+		case core.Count:
+			var count int64
+			count, runErr = consumeCount(runCtx, current, terminal, len(steps)+1)
+			if runErr == nil {
+				value = count
+			}
+
+		default:
+			runErr = fmt.Errorf("unsupported terminal kind %v", terminal.Kind)
 		}
+	} else {
+		for {
+			result, open, err := receive(runCtx, current.events)
+			if err != nil {
+				runErr = err
+				break
+			}
 
-		if !open {
-			break
-		}
+			if !open {
+				break
+			}
 
-		if result.err != nil {
-			runErr = result.err
-			break
-		}
+			if result.err != nil {
+				runErr = result.err
+				break
+			}
 
-		err = out.WriteItem(runCtx, result.item)
-		if err != nil {
-			runErr = outputError(ctx, err)
-			break
+			err = out.WriteItem(runCtx, result.item)
+			if err != nil {
+				runErr = outputError(ctx, err)
+				break
+			}
 		}
 	}
 
@@ -123,6 +140,18 @@ func Run(ctx context.Context, plan *core.Plan, src core.Source, out core.Output)
 	err = ctx.Err()
 	if err != nil {
 		return err
+	}
+
+	if hasTerminal {
+		err = out.WriteValue(runCtx, value)
+		if err != nil {
+			return outputError(ctx, err)
+		}
+
+		err = ctx.Err()
+		if err != nil {
+			return err
+		}
 	}
 
 	err = out.End(runCtx)
@@ -170,12 +199,26 @@ func validatePlan(plan *core.Plan) ([]core.Step, error) {
 		return nil, errors.New("plan is nil")
 	}
 
-	if plan.ResultKind() != core.Records {
+	kind := plan.ResultKind()
+	if kind != core.Records && kind != core.Value {
 		return nil, errors.New("unsupported result kind")
 	}
 
+	terminal, hasTerminal := plan.Terminal()
+	if hasTerminal {
+		switch terminal.Kind {
+		case core.Count:
+			if terminal.Key != nil {
+				return nil, errors.New("count terminal must not have a key")
+			}
+
+		default:
+			return nil, fmt.Errorf("unsupported terminal kind %v", terminal.Kind)
+		}
+	}
+
 	steps := plan.Steps()
-	if len(steps) == 0 {
+	if len(steps) == 0 && !hasTerminal {
 		return nil, errors.New("plan has no steps")
 	}
 

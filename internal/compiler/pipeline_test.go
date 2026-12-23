@@ -85,14 +85,40 @@ func FuzzCompilePipeline(f *testing.F) {
 			t.Fatal("successful compilation returned a nil plan")
 		}
 
-		if first.ResultKind() != core.Records || second.ResultKind() != core.Records {
-			t.Fatal("expected record plans")
+		last := tree.Stages[len(tree.Stages)-1]
+		wantTerminal := last.Name.Lexeme == "count"
+		wantKind := core.Records
+		wantSteps := len(tree.Stages)
+
+		if wantTerminal {
+			wantKind = core.Value
+			wantSteps--
+		}
+
+		for _, plan := range []*core.Plan{first, second} {
+			if plan.ResultKind() != wantKind {
+				t.Fatalf("got result kind %v, want %v", plan.ResultKind(), wantKind)
+			}
+
+			terminal, ok := plan.Terminal()
+			if ok != wantTerminal {
+				t.Fatalf("terminal present=%t, want %t", ok, wantTerminal)
+			}
+
+			if wantTerminal {
+				if len(last.Args) != 0 ||
+					terminal.Kind != core.Count ||
+					terminal.Key != nil ||
+					terminal.Span != last.Range {
+					t.Fatalf("invalid count terminal: %+v", terminal)
+				}
+			}
 		}
 
 		firstSteps := first.Steps()
 		secondSteps := second.Steps()
-		if len(firstSteps) != len(tree.Stages) || len(secondSteps) != len(tree.Stages) {
-			t.Fatal("step count does not match stage count")
+		if len(firstSteps) != wantSteps || len(secondSteps) != wantSteps {
+			t.Fatal("step count does not match transformation stages")
 		}
 
 		ungroup := func(expr ast.Expr) ast.Expr {
@@ -105,7 +131,7 @@ func FuzzCompilePipeline(f *testing.F) {
 			}
 		}
 
-		for i, stage := range tree.Stages {
+		for i, stage := range tree.Stages[:wantSteps] {
 			for _, step := range []core.Step{firstSteps[i], secondSteps[i]} {
 				if step.Span != stage.Range {
 					t.Fatalf("unexpected span for step %d", i+1)
@@ -313,6 +339,111 @@ func TestCompilePipelineConsecutiveLimits(t *testing.T) {
 		if steps[i].Kind != core.Limit || steps[i].Limit != want {
 			t.Fatalf("unexpected step %d: %+v", i+1, steps[i])
 		}
+	}
+}
+
+func TestCompilePipelineCount(t *testing.T) {
+	tests := []struct {
+		source    string
+		wantSteps int
+	}{
+		{
+			source:    "count()",
+			wantSteps: 0,
+		},
+		{
+			source:    "skip(1).count()",
+			wantSteps: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.source, func(t *testing.T) {
+			tree := parsePipeline(t, tt.source)
+			plan, err := CompilePipeline(tree)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if plan.ResultKind() != core.Value {
+				t.Fatalf("got result kind %v, want Value", plan.ResultKind())
+			}
+
+			steps := plan.Steps()
+			if len(steps) != tt.wantSteps {
+				t.Fatalf("got %d steps, want %d", len(steps), tt.wantSteps)
+			}
+
+			if tt.wantSteps == 1 && steps[0].Kind != core.Offset {
+				t.Fatalf("got step %+v, want offset", steps[0])
+			}
+
+			terminal, ok := plan.Terminal()
+			if !ok {
+				t.Fatal("terminal missing")
+			}
+
+			last := tree.Stages[len(tree.Stages)-1]
+			if terminal.Kind != core.Count || terminal.Key != nil || terminal.Span != last.Range {
+				t.Fatalf("unexpected terminal: %+v", terminal)
+			}
+		})
+	}
+}
+
+func TestCompilePipelineCountErrors(t *testing.T) {
+	tests := []struct {
+		source    string
+		wantCause string
+		stage     int
+	}{
+		{
+			source:    "count(1)",
+			wantCause: "count requires no arguments",
+			stage:     0,
+		},
+		{
+			source:    "count().take(1)",
+			wantCause: "terminal must be last",
+			stage:     0,
+		},
+		{
+			source:    "count().count()",
+			wantCause: "terminal must be last",
+			stage:     0,
+		},
+		{
+			source:    "where(true).count().skip(1)",
+			wantCause: "terminal must be last",
+			stage:     1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.source, func(t *testing.T) {
+			tree := parsePipeline(t, tt.source)
+			plan, err := CompilePipeline(tree)
+
+			if plan != nil {
+				t.Fatal("expected no plan on error")
+			}
+
+			var compileErr *Error
+			if !errors.As(err, &compileErr) {
+				t.Fatalf("got error %v, want *Error", err)
+			}
+
+			stage := tree.Stages[tt.stage]
+			if compileErr.Stage != "count" ||
+				compileErr.StageIndex != tt.stage+1 ||
+				compileErr.Span != stage.Name.Span {
+				t.Fatalf("unexpected error context: %+v", compileErr)
+			}
+
+			if !strings.Contains(compileErr.Cause.Error(), tt.wantCause) {
+				t.Fatalf("got cause %q, want %q", compileErr.Cause, tt.wantCause)
+			}
+		})
 	}
 }
 
@@ -990,11 +1121,6 @@ func TestCompilePipelineUnsupportedStages(t *testing.T) {
 		{
 			source:    "Where(x)",
 			wantError: "unknown stage",
-			stage:     0,
-		},
-		{
-			source:    "count()",
-			wantError: "unsupported stage",
 			stage:     0,
 		},
 		{

@@ -3,10 +3,11 @@ package json
 import (
 	"bufio"
 	"context"
-	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"io"
+
+	stdjson "encoding/json"
 
 	"github.com/ashscodes/clinq/internal/core"
 )

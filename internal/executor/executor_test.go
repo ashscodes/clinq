@@ -79,6 +79,23 @@ func (s blockingSource) Read(ctx context.Context, _ func(core.Item) error) error
 	return ctx.Err()
 }
 
+type blockingValueOutput struct {
+	recordingValueOutput
+	entered chan struct{}
+}
+
+func (o *blockingValueOutput) WriteValue(ctx context.Context, _ any) error {
+	select {
+	case <-o.sourceExited:
+	default:
+		return errors.New("source still running during WriteValue")
+	}
+
+	close(o.entered)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 type cancellingBeginOutput struct {
 	recordingOutput
 	cancel context.CancelFunc
@@ -120,6 +137,42 @@ func (o *completionOutput) End(ctx context.Context) error {
 	return ctx.Err()
 }
 
+type countingOutput struct {
+	count int
+}
+
+func (o *countingOutput) Begin(ctx context.Context, _ core.ResultKind) error {
+	return ctx.Err()
+}
+
+func (o *countingOutput) End(ctx context.Context) error {
+	return ctx.Err()
+}
+
+func (o *countingOutput) WriteItem(ctx context.Context, _ core.Item) error {
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	o.count++
+	return nil
+}
+
+func (o *countingOutput) WriteValue(_ context.Context, _ any) error {
+	return errors.New("unexpected value write")
+}
+
+type countTestSource struct {
+	exited chan struct{}
+	source core.Source
+}
+
+func (s countTestSource) Read(ctx context.Context, emit func(core.Item) error) error {
+	defer close(s.exited)
+	return s.source.Read(ctx, emit)
+}
+
 type endFailOutput struct {
 	recordingOutput
 	cause    error
@@ -150,6 +203,34 @@ func (o *exitCheckingOutput) End(ctx context.Context) error {
 		return errors.New("source still running during End")
 	}
 	return o.recordingOutput.End(ctx)
+}
+
+type failingCountOutput struct {
+	cause    error
+	endCalls int
+	failAt   string
+	recordingValueOutput
+}
+
+func (o *failingCountOutput) End(ctx context.Context) error {
+	o.endCalls++
+
+	if o.failAt == "end" {
+		return o.cause
+	}
+	return o.recordingValueOutput.End(ctx)
+}
+
+func (o *failingCountOutput) WriteValue(ctx context.Context, value any) error {
+	err := o.recordingValueOutput.WriteValue(ctx, value)
+	if err != nil {
+		return err
+	}
+
+	if o.failAt == "write" {
+		return o.cause
+	}
+	return nil
 }
 
 type joinedErrorOutput struct {
@@ -215,32 +296,6 @@ func (s missingNameSource) Read(ctx context.Context, emit func(core.Item) error)
 	}
 }
 
-type countingOutput struct {
-	count int
-}
-
-func (o *countingOutput) Begin(ctx context.Context, _ core.ResultKind) error {
-	return ctx.Err()
-}
-
-func (o *countingOutput) End(ctx context.Context) error {
-	return ctx.Err()
-}
-
-func (o *countingOutput) WriteItem(ctx context.Context, _ core.Item) error {
-	err := ctx.Err()
-	if err != nil {
-		return err
-	}
-
-	o.count++
-	return nil
-}
-
-func (o *countingOutput) WriteValue(_ context.Context, _ any) error {
-	return errors.New("unexpected value write")
-}
-
 type recordingOutput struct {
 	begins int
 	ends   int
@@ -293,6 +348,30 @@ func (o *recordingOutput) WriteItem(ctx context.Context, item core.Item) error {
 
 func (o *recordingOutput) WriteValue(_ context.Context, _ any) error {
 	return errors.New("unexpected value write")
+}
+
+type recordingValueOutput struct {
+	recordingOutput
+	sourceExited <-chan struct{}
+	value        any
+	valueWrites  int
+}
+
+func (o *recordingValueOutput) WriteValue(ctx context.Context, value any) error {
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	select {
+	case <-o.sourceExited:
+	default:
+		return errors.New("source still running during WriteValue")
+	}
+
+	o.value = value
+	o.valueWrites++
+	return nil
 }
 
 type trackingSource struct {
@@ -649,6 +728,282 @@ func TestRunConcurrentReuse(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRunCount(t *testing.T) {
+	records := sliceSource{
+		{"id": int64(1)},
+		{"id": int64(2)},
+		{"id": int64(3)},
+	}
+
+	tests := []struct {
+		query string
+		items sliceSource
+		want  int64
+	}{
+		{
+			query: "count()",
+			want:  0,
+		},
+		{
+			query: "count()",
+			items: records,
+			want:  3,
+		},
+		{
+			query: "skip(1).count()",
+			items: records,
+			want:  2,
+		},
+		{
+			query: "where(id > 1).count()",
+			items: records,
+			want:  2,
+		},
+		{
+			query: "take(0).count()",
+			items: records,
+			want:  0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			source := countTestSource{
+				source: tt.items,
+				exited: make(chan struct{}),
+			}
+			out := &recordingValueOutput{
+				sourceExited: source.exited,
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			err := Run(ctx, compilePlan(t, tt.query), source, out)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if out.value != tt.want || out.valueWrites != 1 {
+				t.Fatalf("got value %#v with %d writes, want %d with one write",
+					out.value, out.valueWrites, tt.want)
+			}
+
+			if out.kind != core.Value || out.begins != 1 || out.ends != 1 ||
+				len(out.items) != 0 {
+				t.Fatalf("unexpected output lifecycle: %+v", out)
+			}
+		})
+	}
+}
+
+func TestRunCountAfterTakeDoesNotDemandLateFailure(t *testing.T) {
+	cause := errors.New("undemanded source failure")
+	source := afterItemFailureSource{
+		cause:       cause,
+		waitForStop: true,
+		exited:      make(chan struct{}),
+	}
+
+	out := &recordingValueOutput{
+		sourceExited: source.exited,
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	err := Run(ctx, compilePlan(t, "take(1).count()"), source, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if out.value != int64(1) || out.valueWrites != 1 || out.ends != 1 {
+		t.Fatalf("unexpected output: %+v", out)
+	}
+}
+
+func TestRunCountCancellationDuringCollection(t *testing.T) {
+	testCtx, timeout := context.WithTimeout(t.Context(), 5*time.Second)
+	defer timeout()
+
+	ctx, cancel := context.WithCancel(testCtx)
+	defer cancel()
+
+	source := blockingSource{
+		started: make(chan struct{}),
+		exited:  make(chan struct{}),
+	}
+	out := &recordingValueOutput{
+		sourceExited: source.exited,
+	}
+
+	plan := compilePlan(t, "count()")
+	done := make(chan error, 1)
+
+	go func() {
+		done <- Run(ctx, plan, source, out)
+	}()
+
+	select {
+	case <-source.started:
+	case <-testCtx.Done():
+		t.Fatalf("waiting for source: %v", testCtx.Err())
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got error %v, want context.Canceled", err)
+		}
+
+	case <-testCtx.Done():
+		t.Fatalf("waiting for Run: %v", testCtx.Err())
+	}
+
+	if out.begins != 1 || out.valueWrites != 0 || out.ends != 0 {
+		t.Fatalf("unexpected output lifecycle: %+v", out)
+	}
+
+	select {
+	case <-source.exited:
+	default:
+		t.Fatal("source has not exited after Run")
+	}
+}
+
+func TestRunCountCancellationDuringValueWrite(t *testing.T) {
+	testCtx, timeout := context.WithTimeout(t.Context(), 5*time.Second)
+	defer timeout()
+
+	ctx, cancel := context.WithCancel(testCtx)
+	defer cancel()
+
+	source := countTestSource{
+		source: sliceSource{{"id": int64(1)}},
+		exited: make(chan struct{}),
+	}
+
+	out := &blockingValueOutput{
+		recordingValueOutput: recordingValueOutput{
+			sourceExited: source.exited,
+		},
+		entered: make(chan struct{}),
+	}
+
+	plan := compilePlan(t, "count()")
+	done := make(chan error, 1)
+
+	go func() {
+		done <- Run(ctx, plan, source, out)
+	}()
+
+	select {
+	case <-out.entered:
+	case <-testCtx.Done():
+		t.Fatalf("waiting for WriteValue: %v", testCtx.Err())
+	}
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("got error %v, want context.Canceled", err)
+		}
+
+	case <-testCtx.Done():
+		t.Fatalf("waiting for Run: %v", testCtx.Err())
+	}
+
+	if out.kind != core.Value || out.begins != 1 || out.ends != 0 {
+		t.Fatalf("unexpected output lifecycle: %+v", out)
+	}
+}
+
+func TestRunCountOutputFailures(t *testing.T) {
+	tests := []struct {
+		failAt       string
+		wantEndCalls int
+	}{
+		{
+			failAt:       "write",
+			wantEndCalls: 0,
+		},
+		{
+			failAt:       "end",
+			wantEndCalls: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.failAt, func(t *testing.T) {
+			cause := errors.New("injected output failure")
+			source := countTestSource{
+				source: sliceSource{{"id": int64(1)}},
+				exited: make(chan struct{}),
+			}
+
+			out := &failingCountOutput{
+				recordingValueOutput: recordingValueOutput{
+					sourceExited: source.exited,
+				},
+				cause:  cause,
+				failAt: tt.failAt,
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			err := Run(ctx, compilePlan(t, "count()"), source, out)
+			if !errors.Is(err, cause) {
+				t.Fatalf("got error %v, want %v", err, cause)
+			}
+
+			var runErr *Error
+			if !errors.As(err, &runErr) || runErr.Phase != "output" {
+				t.Fatalf("got error %v, want output error", err)
+			}
+
+			if out.value != int64(1) || out.valueWrites != 1 ||
+				out.endCalls != tt.wantEndCalls || out.ends != 0 {
+				t.Fatalf("unexpected output lifecycle: %+v", out)
+			}
+		})
+	}
+}
+
+func TestRunCountPropagatesLateSourceFailure(t *testing.T) {
+	cause := errors.New("source failed after one record")
+	source := afterItemFailureSource{
+		cause:  cause,
+		exited: make(chan struct{}),
+	}
+
+	out := &recordingValueOutput{
+		sourceExited: source.exited,
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	err := Run(ctx, compilePlan(t, "count()"), source, out)
+	if !errors.Is(err, cause) {
+		t.Fatalf("got error %v, want %v", err, cause)
+	}
+
+	if out.begins != 1 || out.valueWrites != 0 || out.ends != 0 {
+		t.Fatalf("unexpected output lifecycle: %+v", out)
+	}
+
+	select {
+	case <-source.exited:
+	default:
+		t.Fatal("source has not exited after Run")
 	}
 }
 
@@ -1248,6 +1603,19 @@ func TestRunRejectsInvalidPlans(t *testing.T) {
 				},
 			}),
 		},
+		{
+			name: "unknown terminal",
+			plan: core.NewTerminalPlan(nil, core.Terminal{
+				Kind: core.TerminalKind(255),
+			}),
+		},
+		{
+			name: "count with key",
+			plan: core.NewTerminalPlan(nil, core.Terminal{
+				Kind: core.Count,
+				Key:  evaluate,
+			}),
+		},
 	}
 
 	for _, tt := range tests {
@@ -1523,6 +1891,43 @@ func TestRunZeroLimitEndlessSource(t *testing.T) {
 
 	default:
 		// A future implementation may avoid starting the source.
+	}
+}
+
+func TestValidateCountPlan(t *testing.T) {
+	tests := []struct {
+		name      string
+		plan      *core.Plan
+		wantSteps int
+	}{
+		{
+			name: "terminal only",
+			plan: core.NewTerminalPlan(nil, core.Terminal{
+				Kind: core.Count,
+			}),
+		},
+		{
+			name: "offset then terminal",
+			plan: core.NewTerminalPlan(
+				[]core.Step{
+					{Kind: core.Offset, Limit: 1},
+				},
+				core.Terminal{Kind: core.Count}),
+			wantSteps: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			steps, err := validatePlan(tt.plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if len(steps) != tt.wantSteps {
+				t.Fatalf("got %d steps, want %d", len(steps), tt.wantSteps)
+			}
+		})
 	}
 }
 

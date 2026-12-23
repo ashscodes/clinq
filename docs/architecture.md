@@ -39,6 +39,19 @@ When `take` reaches its limit, earlier stages stop and later stages finish proce
 
 See the [performance measurements](performance.md) for the cost of adding stages and selecting more fields.
 
+## Returning a count
+
+The compiler keeps `count()` separate from the steps that pass records along. This final operation is called a terminal. For `count()` alone, the executor counts records directly from the source. For `where(active).count()`, it counts only the records that pass the filter. Either way, it keeps a running total without storing the records.
+
+In Go, `query.ResultKind()` tells you what your output will receive before you run the query.
+
+| Result kind | What happens after `Begin` on a successful run |
+| --- | --- |
+| `clinq.Records` | The executor calls `WriteItem` for each record as it arrives. |
+| `clinq.Value` | The executor waits for all workers to finish, then calls `WriteValue` once with the `int64` count. |
+
+Both paths finish with `End` on success. If a source or stage fails while counting, the executor returns the error without writing a partial count.
+
 ## Project structure
 
 | Package | Responsibility |

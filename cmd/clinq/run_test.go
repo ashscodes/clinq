@@ -122,6 +122,20 @@ func TestCLIExecutableSmoke(t *testing.T) {
 			wantStdout:          `[{"name":"Alice"}`,
 			wantStderrSubstring: "line 2",
 		},
+		{
+			name:       "count with JSON output",
+			args:       []string{"count()"},
+			input:      `[{"id":1},{"id":2}]`,
+			wantCode:   0,
+			wantStdout: "2\n",
+		},
+		{
+			name:       "count with JSONL output",
+			args:       []string{"--output", "jsonl", "skip(1).count()"},
+			input:      "{\"id\":1}\n{\"id\":2}\n",
+			wantCode:   0,
+			wantStdout: "1\n",
+		},
 	}
 
 	for _, tt := range tests {
@@ -129,6 +143,10 @@ func TestCLIExecutableSmoke(t *testing.T) {
 			code, stdout, stderr := runCLIExecutable(t, executable, tt.args, tt.input)
 			if code != tt.wantCode {
 				t.Fatalf("got exit code %d, want %d; stderr: %s", code, tt.wantCode, stderr)
+			}
+
+			if tt.wantCode == 0 && stderr != "" {
+				t.Fatalf("got stderr %q, want empty", stderr)
 			}
 
 			if stdout != tt.wantStdout {
@@ -517,6 +535,110 @@ func TestRunCompileErrorsDoNotTouchResultEndpoints(t *testing.T) {
 	}
 }
 
+func TestRunCountLateInputFailure(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{
+			name: "JSON output",
+			args: []string{"count()"},
+		},
+		{
+			name: "JSONL output",
+			args: []string{"--output", "jsonl", "count()"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout bytes.Buffer
+			var stderr bytes.Buffer
+
+			code := run(
+				t.Context(),
+				tt.args,
+				strings.NewReader("{\"id\":1}\n{\"id\":\n"),
+				&stdout,
+				&stderr)
+
+			if code != 1 {
+				t.Fatalf("got exit code %d, want 1; stderr: %s", code, stderr.String())
+			}
+
+			if stdout.Len() != 0 {
+				t.Fatalf("got stdout %q, want no value", stdout.String())
+			}
+
+			if !strings.Contains(stderr.String(), "input") {
+				t.Fatalf("got stderr %q, want input diagnostic", stderr.String())
+			}
+		})
+	}
+}
+
+func TestRunCountOutputFormats(t *testing.T) {
+	tests := []struct {
+		name  string
+		args  []string
+		input string
+		want  string
+	}{
+		{
+			name:  "JSON array input and JSON output",
+			args:  []string{"count()"},
+			input: `[{"id":1},{"id":2}]`,
+			want:  "2\n",
+		},
+		{
+			name:  "JSONL input and JSONL output",
+			args:  []string{"--output", "jsonl", "count()"},
+			input: "{\"id\":1}\n{\"id\":2}\n",
+			want:  "2\n",
+		},
+		{
+			name:  "empty input",
+			args:  []string{"count()"},
+			input: "",
+			want:  "0\n",
+		},
+		{
+			name:  "skip then count",
+			args:  []string{"--output", "jsonl", "skip(1).count()"},
+			input: `[{"id":1},{"id":2},{"id":3}]`,
+			want:  "2\n",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout bytes.Buffer
+			var stderr bytes.Buffer
+
+			code := run(
+				t.Context(),
+				tt.args,
+				strings.NewReader(tt.input),
+				&stdout,
+				&stderr)
+
+			if code != 0 {
+				t.Fatalf("got exit code %d, want 0; stderr: %s", code, stderr.String())
+			}
+
+			got := stdout.String()
+			if got != tt.want {
+				t.Fatalf("got stdout %q, want %q", got, tt.want)
+			}
+
+			got = stderr.String()
+			if got != "" {
+				t.Fatalf("got stderr %q, want empty", got)
+			}
+		})
+	}
+}
+
 func TestRunDoesNotCloseBorrowedInputOnCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -635,6 +757,15 @@ func TestRunHelpAndInvalidArguments(t *testing.T) {
 			wantStderr: []string{
 				"unknown option",
 				"Usage:",
+			},
+		},
+		{
+			name:     "terminal followed by stage",
+			args:     []string{"count().take(1)"},
+			wantCode: 2,
+			wantStderr: []string{
+				"stage 1 (count)",
+				"terminal must be last",
 			},
 		},
 	}

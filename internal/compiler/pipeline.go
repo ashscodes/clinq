@@ -27,6 +27,32 @@ func CompilePipeline(tree *ast.Pipeline) (*core.Plan, error) {
 	steps := make([]core.Step, 0, len(tree.Stages))
 
 	for i, stage := range tree.Stages {
+		if stage.Name.Lexeme == "count" {
+			if i != len(tree.Stages)-1 {
+				return nil, &Error{
+					Cause:      errors.New("terminal must be last"),
+					Span:       stage.Name.Span,
+					Stage:      stage.Name.Lexeme,
+					StageIndex: i + 1,
+				}
+			}
+
+			if len(stage.Args) != 0 {
+				return nil, &Error{
+					Cause:      errors.New("count requires no arguments"),
+					Span:       stage.Name.Span,
+					Stage:      stage.Name.Lexeme,
+					StageIndex: i + 1,
+				}
+			}
+
+			terminal := core.Terminal{
+				Kind: core.Count,
+				Span: stage.Range,
+			}
+			return core.NewTerminalPlan(steps, terminal), nil
+		}
+
 		step, err := compileStage(stage)
 		if err != nil {
 			compileErr, ok := errors.AsType[*Error](err)
@@ -126,8 +152,7 @@ func compileStage(stage ast.Stage) (core.Step, error) {
 	case "where":
 		return compileWhere(stage)
 
-	case "count",
-		"first",
+	case "first",
 		"last",
 		"max",
 		"maxBy",

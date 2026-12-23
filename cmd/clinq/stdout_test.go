@@ -90,6 +90,82 @@ func BenchmarkInterruptibleOutputWriteItem(b *testing.B) {
 	})
 }
 
+func TestInterruptibleOutputCancelsBlockedValueWrite(t *testing.T) {
+	tests := []struct {
+		name   string
+		format jsonadapter.OutputFormat
+	}{
+		{
+			name:   "JSON",
+			format: jsonadapter.JSON,
+		},
+		{
+			name:   "JSONL",
+			format: jsonadapter.JSONL,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			testCtx, timeout := context.WithTimeout(t.Context(), 5*time.Second)
+			defer timeout()
+
+			ctx, cancel := context.WithCancel(testCtx)
+
+			writerErr := errors.New("underlying write failure")
+			writer := &blockingWriter{
+				entered:  make(chan struct{}),
+				closed:   make(chan struct{}),
+				writeErr: errors.Join(os.ErrClosed, writerErr),
+			}
+
+			out := interruptibleOutput{
+				output: jsonadapter.NewOutput(writer, tt.format),
+			}
+
+			stop := watchOutputCancellation(ctx, writer)
+
+			defer func() {
+				cancel()
+				stop()
+			}()
+
+			err := out.Begin(ctx, core.Value)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			done := make(chan error, 1)
+
+			go func() {
+				done <- out.WriteValue(ctx, int64(1))
+			}()
+
+			select {
+			case <-writer.entered:
+			case <-testCtx.Done():
+				t.Fatalf("waiting for blocked write: %v", testCtx.Err())
+			}
+
+			cancel()
+
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("got error %v, want context cancellation", err)
+				}
+
+				if !errors.Is(err, writerErr) {
+					t.Fatalf("got error %v, want writer error preserved", err)
+				}
+
+			case <-testCtx.Done():
+				t.Fatalf("waiting for WriteValue: %v", testCtx.Err())
+			}
+		})
+	}
+}
+
 func TestInterruptibleOutputClosesBlockedWriterOnCancel(t *testing.T) {
 	writer := &blockingWriter{
 		entered: make(chan struct{}),

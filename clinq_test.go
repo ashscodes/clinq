@@ -94,6 +94,23 @@ func (s sliceSource) Read(ctx context.Context, emit func(clinq.Item) error) erro
 	return nil
 }
 
+type valueRecordingOutput struct {
+	recordingOutput
+	value  any
+	writes int
+}
+
+func (o *valueRecordingOutput) WriteValue(ctx context.Context, value any) error {
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	o.value = value
+	o.writes++
+	return nil
+}
+
 func TestCompileErrorPhases(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -130,6 +147,63 @@ func TestCompileErrorPhases(t *testing.T) {
 
 			if !strings.HasPrefix(err.Error(), tt.wantPrefix) {
 				t.Fatalf("got error %q, want prefix %q", err, tt.wantPrefix)
+			}
+		})
+	}
+}
+
+func TestCountQueryCanRunInParallel(t *testing.T) {
+	query, err := clinq.Compile("where(active).count()")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if query.ResultKind() != clinq.Value {
+		t.Fatalf("got result kind %v, want Value", query.ResultKind())
+	}
+
+	tests := []struct {
+		name  string
+		items []clinq.Item
+		want  int64
+	}{
+		{
+			name: "two matches",
+			items: []clinq.Item{
+				{"active": true},
+				{"active": false},
+				{"active": true},
+			},
+			want: 2,
+		},
+		{
+			name: "no matches",
+			items: []clinq.Item{
+				{"active": false},
+			},
+			want: 0,
+		},
+		{
+			name: "empty source",
+			want: 0,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			source := sliceSource{items: tt.items}
+			out := &valueRecordingOutput{}
+
+			err := query.Run(t.Context(), source, out)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if out.kind != clinq.Value || out.value != tt.want ||
+				out.writes != 1 || !out.ended || len(out.items) != 0 {
+				t.Fatalf("unexpected output: %+v", out)
 			}
 		})
 	}
@@ -306,6 +380,17 @@ func TestQueryPreservesJoinedEOFReaderErrorAndSkipsEnd(t *testing.T) {
 				t.Fatalf("got emitted items %#v, want %#v", out.items, tt.want)
 			}
 		})
+	}
+}
+
+func TestResultKindForNilOrUninitializedQuery(t *testing.T) {
+	var nilQuery *clinq.Query
+
+	for _, query := range []*clinq.Query{nilQuery, {}} {
+		got := query.ResultKind()
+		if got != 0 {
+			t.Fatalf("got result kind %v, want zero", got)
+		}
 	}
 }
 

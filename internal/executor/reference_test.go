@@ -154,6 +154,95 @@ func (r *referenceRunner) next(i int) (core.Item, bool, error) {
 	}
 }
 
+func FuzzCountRun(f *testing.F) {
+	f.Add([]byte{}, []byte{})
+	f.Add([]byte{0, 1, 3}, []byte{14, 9})
+	f.Add([]byte{0, fuzzMissingID}, []byte{14, 2})
+
+	f.Fuzz(func(t *testing.T, rows, stages []byte) {
+		if len(rows) > 32 {
+			rows = rows[:32]
+		}
+
+		if len(stages) > 8 {
+			stages = stages[:8]
+		}
+
+		query := "count()"
+		if len(stages) > 0 {
+			query = fuzzQuery(stages) + ".count()"
+		}
+
+		plan := compilePlan(t, query)
+		modelItems := fuzzItems(rows)
+		runItems := fuzzItems(rows)
+		want := runReference(plan, modelItems)
+
+		source := countTestSource{
+			source: sliceSource(runItems),
+			exited: make(chan struct{}),
+		}
+
+		out := &recordingValueOutput{
+			sourceExited: source.exited,
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		err := Run(ctx, plan, source, out)
+
+		if !reflect.DeepEqual(runItems, modelItems) {
+			t.Fatal("Run mutated its input records")
+		}
+
+		if out.kind != core.Value || out.begins != 1 || len(out.items) != 0 {
+			t.Fatalf("unexpected output startup: %+v", out)
+		}
+
+		if want.failure == nil {
+			if err != nil {
+				t.Fatalf("Run returned unexpected error: %v", err)
+			}
+
+			wantCount := int64(len(want.items))
+			if out.value != wantCount || out.valueWrites != 1 || out.ends != 1 {
+				t.Fatalf("got output %+v, want count %d", out, wantCount)
+			}
+			return
+		}
+
+		if out.valueWrites != 0 || out.ends != 0 {
+			t.Fatalf("wrote or finalized a value after failure: %+v", out)
+		}
+
+		var runErr *Error
+		if !errors.As(err, &runErr) {
+			t.Fatalf("got error %v, want *Error", err)
+		}
+
+		if runErr.Phase != "evaluate" ||
+			runErr.Stage != want.failure.stage ||
+			runErr.StageIndex != want.failure.stageIndex ||
+			runErr.Record != want.failure.record ||
+			runErr.Span == nil ||
+			*runErr.Span != want.failure.span {
+			t.Fatalf("unexpected error context: %+v", runErr)
+		}
+
+		var evalErr *eval.Error
+		hasEvalError := errors.As(err, &evalErr)
+
+		if want.failure.category == "evaluation" {
+			if !hasEvalError || evalErr.Span != want.failure.span {
+				t.Fatalf("missing evaluation error or span: %v", err)
+			}
+		} else if hasEvalError {
+			t.Fatalf("unexpected evaluation error: %v", err)
+		}
+	})
+}
+
 func FuzzRun(f *testing.F) {
 	f.Add([]byte{}, []byte{})
 	f.Add([]byte{0, 1, 3}, []byte{0, 10, 4})

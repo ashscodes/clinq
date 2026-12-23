@@ -16,6 +16,7 @@ This query finds the first two adults and returns their names and ages. [Try it 
 | `select(name, age)` | Keeps the fields you choose | One or more field paths with unique output names |
 | `skip(2)` | Skips the first two records and passes on the rest in order | One non-negative whole number that fits in an `int64` |
 | `take(2)` | Stops after two records | One non-negative whole number that fits in an `int64` |
+| `count()` | Returns the number of records that reach this stage | No arguments. Must be last. |
 
 Order matters. Suppose Alice is 32, Bob is 16 and Charlie is 24, in that order.
 
@@ -29,6 +30,23 @@ After `select(name)`, later stages can only see `name`. For nested fields, `sele
 For both `skip` and `take`, write the count as digits. Decimal numbers, exponents, field names and calculations such as `skip(1 + 1)` are rejected.
 
 `skip(0)` passes every record through, while `take(0)` returns no records. If you skip more records than are available, the result is empty.
+
+## Counting records
+
+Use `count()` on its own to count every record, or put it at the end of a query to count the results. With Alice, Bob and Charlie from the example above, the order of the stages changes the answer.
+
+| Query | Result | What gets counted |
+| --- | --- | --- |
+| `count()` | `3` | Everyone |
+| `where(age >= 18).count()` | `2` | Alice and Charlie |
+| `take(2).where(age >= 18).count()` | `1` | Only Alice qualifies among the first two people |
+| `where(age >= 65).count()` | `0` | Nobody matches |
+
+A count is a single number, so no stage can follow it. To count people who live in London, put the condition in `where` and leave the parentheses in `count()` empty.
+
+```text
+where(address.city == "London").count()
+```
 
 ## Expressions
 
@@ -78,19 +96,11 @@ When writing JSON or JSONL, clinq keeps a decimal point or exponent on floats th
 
 ## Planned stages
 
-The following examples show planned features. They are not available yet.
-
-Find the ten oldest active adults and return their names and ages.
+Sorting is planned. Once available, this query will find the ten oldest active adults and return their names and ages.
 
 ```text
 where(active && age >= 18)
 .select(name, age)
 .orderByDescending(age)
 .take(10)
-```
-
-Count records whose nested address lists London as the city.
-
-```text
-where(address.city == "London").count()
 ```

@@ -40,11 +40,23 @@ Run the query with the default JSON output format.
 
 `where` excludes Bob, `select` drops the city field and `take(2)` stops after Alice and Charlie.
 
+## Counting matches
+
+Use the same `users.json` file to count all the adults, including Dana.
+
+```sh
+./dist/clinq 'where(age >= 18).count()' < users.json
+```
+
+Both `--output json` and `--output jsonl` print `3` followed by a newline. An empty input or a filter that matches nobody gives `0`.
+
+The CLI waits until it has counted every record it needs. If reading or evaluating a record fails, it prints no count. A limit such as `take(2).count()` lets the query finish as soon as two records arrive.
+
 ## Input and output
 
 The CLI skips leading whitespace and looks at the first character. A `[` starts an array of objects. A `{` starts JSON Lines (JSONL), where each non-blank line must contain one complete object. Empty or whitespace-only input produces zero records.
 
-| Output option | Standard output | No matches |
+| Output option | For queries that return records | No matches |
 | --- | --- | --- |
 | `--output json` (default) | One JSON array followed by a newline | `[]` followed by a newline |
 | `--output jsonl` | One JSON object per line, including a final newline | No output |

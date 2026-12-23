@@ -27,7 +27,7 @@ printf '%s\n' '{"name":"Alice","age":32}' '{"name":"Bob","age":16}' '{"name":"Ch
 [{"name":"Alice"},{"name":"Charlie"}]
 ```
 
-The CLI detects JSON arrays and JSON Lines automatically. By default it writes a JSON array. Add `--output jsonl` for one object per line.
+The CLI detects JSON arrays and JSON Lines automatically. For record queries, it writes a JSON array by default. Add `--output jsonl` for one object per line.
 
 Records are written as they arrive. **Check the exit status** before using the result, since a later error can leave partial output.
 
@@ -42,7 +42,13 @@ go run ./sample
   < sample/requests.json
 ```
 
-The first match shows a payment service failure at 14:06 UTC. Follow the [checkout incident walkthrough](sample/README.md) to investigate all 19 matching requests. You can also generate the log with `make sample`.
+The first match shows a payment service failure at 14:06 UTC. To count all matching requests, keep the filter and finish with `count()`.
+
+```sh
+./dist/clinq 'where(status == 503 && client.city == "Manchester").count()' < sample/requests.json
+```
+
+The default sample gives `19`. Follow the [checkout incident walkthrough](sample/README.md) to investigate those requests. You can also generate the log with `make sample`.
 
 ## Go API
 
@@ -60,7 +66,7 @@ The [Go API tests](clinq_test.go) show how to supply records and collect results
 
 ## Project status
 
-The CLI and Go package support [`where`, `select`, `skip` and `take`](docs/language.md#stages). Next up are sorting and operations such as `count`, `first` and `maxBy`. The project uses only the Go standard library.
+The CLI and Go package support [`where`, `select`, `skip`, `take` and `count`](docs/language.md#stages). Next up are sorting and operations such as `first`, `last` and `maxBy`. The project uses only the Go standard library.
 
 In an [in-memory benchmark](docs/performance.md#pipeline-throughput) on an Apple M1 Pro, `where(active)` processed 2.05 million records per second. This measures filtering alone, excluding compilation and JSON input and output.
 
