@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"reflect"
@@ -29,6 +30,38 @@ func (r *arrayLookaheadReader) Read(data []byte) (int, error) {
 		return copy(data, []byte("[{}")), nil
 	}
 	return 0, r.sentinel
+}
+
+type chunkedErrorReader struct {
+	data                  []byte
+	offset                int
+	chunkSize             int
+	err                   error
+	finalErrorWithData    bool
+	finalErrorWasReturned bool
+}
+
+func (r *chunkedErrorReader) Read(data []byte) (int, error) {
+	if len(data) == 0 {
+		return 0, nil
+	}
+
+	if r.offset < len(r.data) {
+		n := min(len(data), r.chunkSize, len(r.data)-r.offset)
+		copy(data, r.data[r.offset:r.offset+n])
+		r.offset += n
+		if r.offset == len(r.data) && r.finalErrorWithData && r.err != nil {
+			r.finalErrorWasReturned = true
+			return n, r.err
+		}
+		return n, nil
+	}
+
+	if r.err != nil && !r.finalErrorWasReturned {
+		r.finalErrorWasReturned = true
+		return 0, r.err
+	}
+	return 0, io.EOF
 }
 
 type dataAndErrorReader struct {
@@ -146,6 +179,92 @@ func FuzzJSONSource(f *testing.F) {
 			return nil
 		})
 	})
+}
+
+func TestArrayPreservesFinalReaderErrorsAcrossChunkedReads(t *testing.T) {
+	readerErr := errors.New("underlying reader failure")
+	value := strings.Repeat("x", 9000)
+	data := []byte(`[{"id":"` + value + `"}]`)
+	want := []core.Item{{"id": value}}
+
+	formats := []struct {
+		name   string
+		format InputFormat
+	}{
+		{
+			name:   "auto",
+			format: Auto,
+		},
+		{
+			name:   "array",
+			format: Array,
+		},
+	}
+
+	failures := []struct {
+		name    string
+		err     error
+		wantErr bool
+	}{
+		{
+			name: "EOF",
+			err:  io.EOF,
+		},
+		{
+			name:    "sentinel",
+			err:     readerErr,
+			wantErr: true,
+		},
+		{
+			name:    "joined EOF and sentinel",
+			err:     errors.Join(io.EOF, readerErr),
+			wantErr: true,
+		},
+	}
+
+	for _, format := range formats {
+		for _, chunkSize := range []int{1, 4096, 8192} {
+			for _, finalErrorWithData := range []bool{false, true} {
+				for _, failure := range failures {
+					name := fmt.Sprintf(
+						"%s/chunk-%d/final-error-with-data-%t/%s",
+						format.name,
+						chunkSize,
+						finalErrorWithData,
+						failure.name)
+
+					t.Run(name, func(t *testing.T) {
+						reader := &chunkedErrorReader{
+							data:               data,
+							chunkSize:          chunkSize,
+							err:                failure.err,
+							finalErrorWithData: finalErrorWithData,
+						}
+
+						var got []core.Item
+						err := NewSource(reader, format.format).Read(
+							t.Context(),
+							func(item core.Item) error {
+								got = append(got, item)
+								return nil
+							})
+
+						if failure.wantErr {
+							if !errors.Is(err, readerErr) {
+								t.Fatalf("got error %v, want reader failure %v", err, readerErr)
+							}
+						} else if err != nil {
+							t.Fatalf("got error %v, want nil", err)
+						}
+
+						if !reflect.DeepEqual(got, want) {
+							t.Fatalf("got records %#v, want %#v", got, want)
+						}
+					})
+				}
+			}
+		}
+	}
 }
 
 func TestArrayReadChecksCancellationBeforeLookahead(t *testing.T) {

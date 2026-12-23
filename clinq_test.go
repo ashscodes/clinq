@@ -3,6 +3,7 @@ package clinq_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
@@ -188,35 +189,6 @@ func TestQueryCanBeReused(t *testing.T) {
 	}
 }
 
-func TestQueryPreservesJoinedEOFReaderErrorAndSkipsEnd(t *testing.T) {
-	readerErr := errors.New("underlying reader failure")
-	reader := &joinedEOFReader{
-		data: []byte("{\"id\":1}\n"),
-		err:  readerErr,
-	}
-	source := jsonadapter.NewSource(reader, jsonadapter.Auto)
-
-	query, err := clinq.Compile("where(true)")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	out := &recordingOutput{}
-	err = query.Run(context.Background(), source, out)
-	if !errors.Is(err, readerErr) {
-		t.Fatalf("got error %v, want the reader failure preserved", err)
-	}
-
-	if out.ended {
-		t.Fatal("End called after source returned a joined EOF error")
-	}
-
-	want := []clinq.Item{{"id": int64(1)}}
-	if !reflect.DeepEqual(out.items, want) {
-		t.Fatalf("got emitted items %#v, want %#v", out.items, want)
-	}
-}
-
 func TestQueryCanRunInParallel(t *testing.T) {
 	query, err := clinq.Compile("where(active).select(name).take(1)")
 	if err != nil {
@@ -274,6 +246,64 @@ func TestQueryCanRunInParallel(t *testing.T) {
 			got := runAndCollect(t, query, test.input)
 			if !reflect.DeepEqual(got.items, test.want) {
 				t.Fatalf("got %#v, want %#v", got.items, test.want)
+			}
+		})
+	}
+}
+
+func TestQueryPreservesJoinedEOFReaderErrorAndSkipsEnd(t *testing.T) {
+	readerErr := errors.New("underlying reader failure")
+	query, err := clinq.Compile("where(true)")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name string
+		data []byte
+		want []clinq.Item
+	}{
+		{
+			name: "JSONL",
+			data: []byte("{\"id\":1}\n"),
+			want: []clinq.Item{{"id": int64(1)}},
+		},
+	}
+
+	for _, size := range []int{20, 4000, 5000, 8000, 9000, 12000, 20000, 50000} {
+		value := strings.Repeat("x", size)
+		tests = append(tests, struct {
+			name string
+			data []byte
+			want []clinq.Item
+		}{
+			name: fmt.Sprintf("JSON array string length %d", size),
+			data: []byte(`[{"id":"` + value + `"}]`),
+			want: []clinq.Item{{"id": value}},
+		})
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := &joinedEOFReader{
+				data: tt.data,
+				err:  readerErr,
+			}
+
+			source := jsonadapter.NewSource(reader, jsonadapter.Auto)
+			out := &recordingOutput{}
+
+			err := query.Run(context.Background(), source, out)
+			if !errors.Is(err, readerErr) {
+				t.Fatalf("got error %v, want the reader failure preserved", err)
+			}
+
+			if out.ended {
+				t.Fatal("End called after source returned a joined EOF error")
+			}
+
+			if !reflect.DeepEqual(out.items, tt.want) {
+				t.Fatalf("got emitted items %#v, want %#v", out.items, tt.want)
 			}
 		})
 	}

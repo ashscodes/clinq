@@ -11,11 +11,36 @@ import (
 	"github.com/ashscodes/clinq/internal/core"
 )
 
+type pendingErrorReader struct {
+	pending error
+	reader  io.Reader
+}
+
+func (r *pendingErrorReader) Read(data []byte) (int, error) {
+	if len(data) == 0 {
+		return 0, nil
+	}
+
+	if r.pending != nil {
+		err := r.pending
+		r.pending = nil
+		return 0, err
+	}
+
+	n, err := r.reader.Read(data)
+	if n > 0 && err != nil {
+		r.pending = err
+		return n, nil
+	}
+	return n, err
+}
+
 func readArray(
 	ctx context.Context,
 	reader *bufio.Reader,
 	emit func(core.Item) error) error {
-	decoder := stdjson.NewDecoder(reader)
+	arrayReader := &pendingErrorReader{reader: reader}
+	decoder := stdjson.NewDecoder(arrayReader)
 	decoder.UseNumber()
 
 	err := ctx.Err()
@@ -34,6 +59,7 @@ func readArray(
 	}
 
 	var record int64
+
 	for {
 		err = ctx.Err()
 		if err != nil {
@@ -55,6 +81,7 @@ func readArray(
 		if err != nil {
 			return fmt.Errorf("decode JSON array record %d: %w", record+1, err)
 		}
+
 		record++
 
 		item, err := normalizeJSONRecord(value)
@@ -88,7 +115,8 @@ func readArray(
 		return errors.New("expected the end of the JSON array")
 	}
 
-	tail := bufio.NewReader(io.MultiReader(decoder.Buffered(), reader))
+	tail := bufio.NewReader(io.MultiReader(decoder.Buffered(), arrayReader))
+
 	for {
 		err := ctx.Err()
 		if err != nil {
