@@ -754,8 +754,7 @@ func TestLexOperators(t *testing.T) {
 						gotToken.Kind,
 						gotToken.Lexeme,
 						tt.wantKinds[i],
-						tt.wantLexeme[i],
-					)
+						tt.wantLexeme[i])
 				}
 			}
 		})

@@ -27,8 +27,7 @@ func (e *Error) Error() string {
 		"%v at line %d, column %d",
 		e.Cause,
 		e.Span.Start.Line,
-		e.Span.Start.Column,
-	)
+		e.Span.Start.Column)
 }
 
 // Unwrap returns the underlying evaluation error.

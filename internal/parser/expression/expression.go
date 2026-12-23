@@ -265,8 +265,7 @@ func validateTreeDepth(root ast.Expr) error {
 				entry{
 					expr:  node.Right,
 					depth: nextDepth,
-				},
-			)
+				})
 
 		case *ast.Call:
 			for _, arg := range node.Args {

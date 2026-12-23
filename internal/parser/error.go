@@ -18,6 +18,5 @@ func (e *Error) Error() string {
 		"%s at line %d, column %d",
 		e.Message,
 		e.Span.Start.Line,
-		e.Span.Start.Column,
-	)
+		e.Span.Start.Column)
 }

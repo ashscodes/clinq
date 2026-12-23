@@ -113,8 +113,7 @@ func TestWorkerStopWhileReceiving(t *testing.T) {
 				close(started)
 				_, _, err := receive(ctx, input)
 				return err
-			},
-		)
+			})
 
 		defer output.stop()
 
@@ -165,8 +164,7 @@ func TestWorkerStopWithUndeliveredError(t *testing.T) {
 
 		output := startWorker(ctx, &workers, nil, func(
 			_ context.Context,
-			_ func(core.Item) error,
-		) error {
+			_ func(core.Item) error) error {
 			close(started)
 			return cause
 		})

@@ -125,6 +125,5 @@ func TestGeneratedMemoryRun(t *testing.T) {
 		source.baselineHeap,
 		source.peakHeap,
 		source.peakHeap-source.baselineHeap,
-		source.totalAllocated,
-	)
+		source.totalAllocated)
 }

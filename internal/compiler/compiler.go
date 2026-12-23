@@ -35,8 +35,8 @@ func (e *Error) Error() string {
 		"%s at line %d, column %d",
 		detail,
 		e.Span.Start.Line,
-		e.Span.Start.Column,
-	)
+		e.Span.Start.Column)
+
 	if e.StageIndex != 0 {
 		return fmt.Sprintf("stage %d (%s): %s", e.StageIndex, e.Stage, message)
 	}
