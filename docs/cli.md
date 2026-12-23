@@ -71,6 +71,21 @@ With the default JSON output, you can see the difference between keeping a strea
 | `select(name).first()` | `{"name":"Alice"}` | `null` |
 | `select(name).last()` | `{"name":"Dana"}` | `null` |
 
+## Minimum and maximum
+
+Find the youngest adult in `users.json`. The first command asks for their age and the second asks for their record.
+
+```sh
+./dist/clinq 'where(age >= 18).min(age)' < users.json
+./dist/clinq 'where(age >= 18).minBy(age)' < users.json
+```
+
+The first prints `24`. The second prints `{"age":24,"city":"Bath","name":"Charlie"}`.
+
+For the oldest person, use `max(age)` to get `41` or `select(name, age).maxBy(age)` to get `{"age":41,"name":"Dana"}`.
+
+All four commands write one JSON value followed by a newline in either output format. If nothing matches, they print `null`. If a later record fails to parse or its key is invalid, the CLI reports the error and writes no result.
+
 ## Input and output
 
 The CLI skips leading whitespace and looks at the first character. A `[` starts an array of objects. A `{` starts JSON Lines (JSONL), where each non-blank line must contain one complete object. Empty or whitespace-only input produces zero records.

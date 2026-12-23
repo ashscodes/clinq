@@ -27,6 +27,12 @@ func FuzzCompilePipeline(f *testing.F) {
 		"skip(1).last()",
 		"first().last()",
 		"last(1)",
+		"min(score)",
+		"max(score * 2)",
+		"minBy(score)",
+		"skip(1).maxBy(score)",
+		"min()",
+		"max(score).first()",
 	}
 
 	for _, seed := range seeds {
@@ -90,16 +96,37 @@ func FuzzCompilePipeline(f *testing.F) {
 		}
 
 		last := tree.Stages[len(tree.Stages)-1]
+		wantKey := false
 		wantTerminal := true
+
 		var wantTerminalKind core.TerminalKind
 
 		switch last.Name.Lexeme {
 		case "count":
 			wantTerminalKind = core.Count
+
 		case "first":
 			wantTerminalKind = core.First
+
 		case "last":
 			wantTerminalKind = core.Last
+
+		case "max":
+			wantTerminalKind = core.Max
+			wantKey = true
+
+		case "maxBy":
+			wantTerminalKind = core.MaxBy
+			wantKey = true
+
+		case "min":
+			wantTerminalKind = core.Min
+			wantKey = true
+
+		case "minBy":
+			wantTerminalKind = core.MinBy
+			wantKey = true
+
 		default:
 			wantTerminal = false
 		}
@@ -123,9 +150,14 @@ func FuzzCompilePipeline(f *testing.F) {
 			}
 
 			if wantTerminal {
-				if len(last.Args) != 0 ||
+				wantArgs := 0
+				if wantKey {
+					wantArgs = 1
+				}
+
+				if len(last.Args) != wantArgs ||
 					terminal.Kind != wantTerminalKind ||
-					terminal.Key != nil ||
+					(terminal.Key != nil) != wantKey ||
 					terminal.Span != last.Range {
 					t.Fatalf("invalid terminal: %+v", terminal)
 				}
@@ -542,6 +574,175 @@ func TestCompilePipelineErrorContext(t *testing.T) {
 
 	if errors.Unwrap(err) == nil {
 		t.Fatal("expected an underlying cause")
+	}
+}
+
+func TestCompilePipelineExtrema(t *testing.T) {
+	tests := []struct {
+		query     string
+		wantKind  core.TerminalKind
+		wantKey   any
+		wantSteps int
+	}{
+		{
+			query:    "min(score)",
+			wantKind: core.Min,
+			wantKey:  int64(3),
+		},
+		{
+			query:    "max(score)",
+			wantKind: core.Max,
+			wantKey:  int64(3),
+		},
+		{
+			query:    "minBy(score)",
+			wantKind: core.MinBy,
+			wantKey:  int64(3),
+		},
+		{
+			query:    "maxBy(score)",
+			wantKind: core.MaxBy,
+			wantKey:  int64(3),
+		},
+		{
+			query:    "max(score * 2)",
+			wantKind: core.Max,
+			wantKey:  int64(6),
+		},
+		{
+			query:     "select(score).minBy(score)",
+			wantKind:  core.MinBy,
+			wantKey:   int64(3),
+			wantSteps: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			tree := parsePipeline(t, tt.query)
+			plan, err := CompilePipeline(tree)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if plan.ResultKind() != core.Value {
+				t.Fatalf("got result kind %v, want Value", plan.ResultKind())
+			}
+
+			steps := plan.Steps()
+			if len(steps) != tt.wantSteps {
+				t.Fatalf("got %d steps, want %d", len(steps), tt.wantSteps)
+			}
+
+			terminal, ok := plan.Terminal()
+			if !ok {
+				t.Fatal("terminal missing")
+			}
+
+			last := tree.Stages[len(tree.Stages)-1]
+			if terminal.Kind != tt.wantKind ||
+				terminal.Key == nil ||
+				terminal.Span != last.Range {
+				t.Fatalf("unexpected terminal: %+v", terminal)
+			}
+
+			got, err := terminal.Key(core.Item{"score": int64(3)})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got != tt.wantKey {
+				t.Fatalf("got key %v, want %v", got, tt.wantKey)
+			}
+		})
+	}
+}
+
+func TestCompilePipelineExtremaErrors(t *testing.T) {
+	tests := []struct {
+		query     string
+		wantCause string
+		highlight string
+		stage     int
+	}{
+		{
+			query:     "min()",
+			wantCause: "min requires exactly one argument",
+		},
+		{
+			query:     "max()",
+			wantCause: "max requires exactly one argument",
+		},
+		{
+			query:     "minBy()",
+			wantCause: "minBy requires exactly one argument",
+		},
+		{
+			query:     "maxBy()",
+			wantCause: "maxBy requires exactly one argument",
+		},
+		{
+			query:     "min(age, score)",
+			wantCause: "min requires exactly one argument",
+		},
+		{
+			query:     "maxBy(age, score)",
+			wantCause: "maxBy requires exactly one argument",
+		},
+		{
+			query:     "min(age).take(1)",
+			wantCause: "terminal must be last",
+		},
+		{
+			query:     "where(true).maxBy(age).first()",
+			wantCause: "terminal must be last",
+			stage:     1,
+		},
+		{
+			query:     "take(0).max(unknown(age))",
+			wantCause: "unknown function",
+			highlight: "unknown",
+			stage:     1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			tree := parsePipeline(t, tt.query)
+			plan, err := CompilePipeline(tree)
+
+			if plan != nil {
+				t.Fatal("expected no plan on error")
+			}
+
+			var compileErr *Error
+			if !errors.As(err, &compileErr) {
+				t.Fatalf("got error %v, want *Error", err)
+			}
+
+			stage := tree.Stages[tt.stage]
+			if compileErr.Stage != stage.Name.Lexeme ||
+				compileErr.StageIndex != tt.stage+1 {
+				t.Fatalf("unexpected error context: %+v", compileErr)
+			}
+
+			if tt.highlight == "" {
+				if compileErr.Span != stage.Name.Span {
+					t.Fatalf("got span %+v, want stage name", compileErr.Span)
+				}
+			} else {
+				start := strings.Index(tt.query, tt.highlight)
+				end := start + len(tt.highlight)
+				if compileErr.Span.Start.Offset != start ||
+					compileErr.Span.End.Offset != end {
+					t.Fatalf("unexpected error span: %+v", compileErr.Span)
+				}
+			}
+
+			if !strings.Contains(compileErr.Cause.Error(), tt.wantCause) {
+				t.Fatalf("got cause %q, want %q", compileErr.Cause, tt.wantCause)
+			}
+		})
 	}
 }
 

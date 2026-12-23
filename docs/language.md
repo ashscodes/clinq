@@ -19,6 +19,10 @@ This query finds the first two adults and returns their names and ages. [Try it 
 | `count()` | Returns the number of records that reach this stage | No arguments. Must be last. |
 | `first()` | Returns the first record it receives, or `null` if there are none | No arguments. Must be last. |
 | `last()` | Returns the last record it receives, or `null` if there are none | No arguments. Must be last. |
+| `min(age)` | Returns the smallest value | One expression. Must be last. |
+| `max(age)` | Returns the largest value | One expression. Must be last. |
+| `minBy(age)` | Returns the record with the smallest value | One expression. Must be last. |
+| `maxBy(age)` | Returns the record with the largest value | One expression. Must be last. |
 
 Order matters. Suppose Alice is 32, Bob is 16 and Charlie is 24, in that order.
 
@@ -62,6 +66,22 @@ A count is a single number, so no stage can follow it. To count people who live 
 ```text
 where(address.city == "London").count()
 ```
+
+## Minimum and maximum
+
+Use `min` or `max` for the value itself. Use `minBy` or `maxBy` for the record that produced it. With Alice, Bob and Charlie from the example above, you can ask for the youngest adult's age or their whole record.
+
+| Query | Result |
+| --- | --- |
+| `where(age >= 18).min(age)` | `24` |
+| `where(age >= 18).minBy(age)` | `{"age":24,"name":"Charlie"}` |
+| `max(len(name))` | `7` |
+| `select(name).maxBy(len(name))` | `{"name":"Charlie"}` |
+| `where(age >= 65).max(age)` | `null` |
+
+All four return `null` if no records reach them. If several records tie, the first wins. This also preserves the first value's type when numbers such as `2.0` and `2` compare equal.
+
+The expression must produce numbers throughout the query or strings throughout it. Integers and finite floats can mix. Strings are compared byte by byte in UTF-8 order, with case preserved. A missing field, a `null`, a boolean, an array, an object or a mix of strings and numbers causes an error.
 
 ## Expressions
 

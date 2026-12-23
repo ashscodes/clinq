@@ -209,84 +209,6 @@ func TestCountQueryCanRunInParallel(t *testing.T) {
 	}
 }
 
-func TestFirstLastQueriesCanRunInParallel(t *testing.T) {
-	queries := []struct {
-		query string
-		want  clinq.Item
-	}{
-		{
-			query: "where(active).first()",
-			want: clinq.Item{
-				"id":     int64(1),
-				"active": true,
-			},
-		},
-		{
-			query: "where(active).last()",
-			want: clinq.Item{
-				"id":     int64(3),
-				"active": true,
-			},
-		},
-	}
-
-	for _, tt := range queries {
-		t.Run(tt.query, func(t *testing.T) {
-			query, err := clinq.Compile(tt.query)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			if query.ResultKind() != clinq.Value {
-				t.Fatalf("got result kind %v, want Value", query.ResultKind())
-			}
-
-			runs := []struct {
-				name  string
-				items []clinq.Item
-				want  any
-			}{
-				{
-					name: "matches",
-					items: []clinq.Item{
-						{"id": int64(1), "active": true},
-						{"id": int64(2), "active": false},
-						{"id": int64(3), "active": true},
-					},
-					want: tt.want,
-				},
-				{
-					name:  "no matches",
-					items: []clinq.Item{{"active": false}},
-				},
-				{
-					name: "empty source",
-				},
-			}
-
-			for _, run := range runs {
-				t.Run(run.name, func(t *testing.T) {
-					t.Parallel()
-
-					source := sliceSource{items: run.items}
-					out := &valueRecordingOutput{}
-
-					err := query.Run(t.Context(), source, out)
-					if err != nil {
-						t.Fatal(err)
-					}
-
-					if out.kind != clinq.Value ||
-						!reflect.DeepEqual(out.value, run.want) ||
-						out.writes != 1 || !out.ended || len(out.items) != 0 {
-						t.Fatalf("unexpected output: %+v", out)
-					}
-				})
-			}
-		})
-	}
-}
-
 func TestQueryCanBeReused(t *testing.T) {
 	query, err := clinq.Compile("where(active).select(name).take(1)")
 	if err != nil {
@@ -495,6 +417,109 @@ func TestRunRejectsNilOrUninitializedQuery(t *testing.T) {
 			err := tt.query.Run(t.Context(), nil, nil)
 			if err == nil {
 				t.Fatal("expected query error")
+			}
+		})
+	}
+}
+
+func TestTerminalQueriesCanRunInParallel(t *testing.T) {
+	queries := []struct {
+		query string
+		want  any
+	}{
+		{
+			query: "where(active).first()",
+			want: clinq.Item{
+				"id":     int64(1),
+				"active": true,
+			},
+		},
+		{
+			query: "where(active).last()",
+			want: clinq.Item{
+				"id":     int64(3),
+				"active": true,
+			},
+		},
+		{
+			query: "where(active).min(id)",
+			want:  int64(1),
+		},
+		{
+			query: "where(active).max(id)",
+			want:  int64(3),
+		},
+		{
+			query: "where(active).minBy(id)",
+			want:  clinq.Item{"id": int64(1), "active": true},
+		},
+		{
+			query: "where(active).maxBy(id)",
+			want:  clinq.Item{"id": int64(3), "active": true},
+		},
+	}
+
+	for _, tt := range queries {
+		t.Run(tt.query, func(t *testing.T) {
+			query, err := clinq.Compile(tt.query)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if query.ResultKind() != clinq.Value {
+				t.Fatalf("got result kind %v, want Value", query.ResultKind())
+			}
+
+			runs := []struct {
+				name  string
+				items []clinq.Item
+				want  any
+			}{
+				{
+					name: "matches",
+					items: []clinq.Item{
+						{
+							"id":     int64(1),
+							"active": true,
+						},
+						{
+							"id":     int64(2),
+							"active": false,
+						},
+						{
+							"id":     int64(3),
+							"active": true,
+						},
+					},
+					want: tt.want,
+				},
+				{
+					name:  "no matches",
+					items: []clinq.Item{{"active": false}},
+				},
+				{
+					name: "empty source",
+				},
+			}
+
+			for _, run := range runs {
+				t.Run(run.name, func(t *testing.T) {
+					t.Parallel()
+
+					source := sliceSource{items: run.items}
+					out := &valueRecordingOutput{}
+
+					err := query.Run(t.Context(), source, out)
+					if err != nil {
+						t.Fatal(err)
+					}
+
+					if out.kind != clinq.Value ||
+						!reflect.DeepEqual(out.value, run.want) ||
+						out.writes != 1 || !out.ended || len(out.items) != 0 {
+						t.Fatalf("unexpected output: %+v", out)
+					}
+				})
 			}
 		})
 	}

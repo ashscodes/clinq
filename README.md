@@ -68,7 +68,7 @@ The [Go API tests](clinq_test.go) show how to supply records and collect results
 
 ## Project status
 
-The CLI and Go package support [`where`, `select`, `skip`, `take`, `count`, `first` and `last`](docs/language.md#stages). Next up are sorting and operations such as `maxBy`. The project uses only the Go standard library.
+The CLI and Go package support the same [query stages](docs/language.md#stages), including [`min`, `max`, `minBy` and `maxBy`](docs/cli.md#minimum-and-maximum). Sorting is next. The project uses only the Go standard library.
 
 In an [in-memory benchmark](docs/performance.md#pipeline-throughput) on an Apple M1 Pro, `where(active)` processed 2.05 million records per second. This measures filtering alone, excluding compilation and JSON input and output.
 

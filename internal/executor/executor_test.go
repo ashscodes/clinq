@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -1016,6 +1017,500 @@ func TestRunEndFailure(t *testing.T) {
 	}
 }
 
+func TestRunExtrema(t *testing.T) {
+	records := sliceSource{
+		{"name": "A", "score": int64(2)},
+		{"name": "B", "score": float64(2)},
+		{"name": "C", "score": int64(5)},
+	}
+
+	reversedTies := sliceSource{
+		{"name": "B", "score": float64(2)},
+		{"name": "A", "score": int64(2)},
+	}
+
+	largeNumbers := sliceSource{
+		{"score": float64(9007199254740992)},
+		{"score": int64(9007199254740993)},
+	}
+
+	tests := []struct {
+		name  string
+		query string
+		items sliceSource
+		want  any
+	}{
+		{
+			name:  "empty min",
+			query: "min(score)",
+		},
+		{
+			name:  "empty max",
+			query: "max(score)",
+		},
+		{
+			name:  "empty minBy",
+			query: "minBy(score)",
+		},
+		{
+			name:  "empty maxBy",
+			query: "maxBy(score)",
+		},
+		{
+			name:  "min",
+			query: "min(score)",
+			items: records,
+			want:  int64(2),
+		},
+		{
+			name:  "max",
+			query: "max(score)",
+			items: records,
+			want:  int64(5),
+		},
+		{
+			name:  "minBy",
+			query: "minBy(score)",
+			items: records,
+			want: core.Item{
+				"name":  "A",
+				"score": int64(2),
+			},
+		},
+		{
+			name:  "maxBy",
+			query: "maxBy(score)",
+			items: records,
+			want: core.Item{
+				"name":  "C",
+				"score": int64(5),
+			},
+		},
+		{
+			name:  "expression",
+			query: "max(score * 2)",
+			items: records,
+			want:  int64(10),
+		},
+		{
+			name:  "projected minBy",
+			query: "select(score).minBy(score)",
+			items: records,
+			want: core.Item{
+				"score": int64(2),
+			},
+		},
+		{
+			name:  "earliest tied value keeps its type",
+			query: "min(score)",
+			items: reversedTies,
+			want:  float64(2),
+		},
+		{
+			name:  "earliest tied record wins",
+			query: "minBy(score)",
+			items: reversedTies,
+			want: core.Item{
+				"name":  "B",
+				"score": float64(2),
+			},
+		},
+		{
+			name:  "large mixed numbers",
+			query: "max(score)",
+			items: largeNumbers,
+			want:  int64(9007199254740993),
+		},
+		{
+			name:  "string minimum",
+			query: "min(score)",
+			items: sliceSource{
+				{"score": "a"},
+				{"score": "Z"},
+			},
+			want: "Z",
+		},
+		{
+			name:  "string maximum",
+			query: "max(score)",
+			items: sliceSource{
+				{"score": "a"},
+				{"score": "Z"},
+			},
+			want: "a",
+		},
+		{
+			name:  "max keeps earliest tied value",
+			query: "max(score)",
+			items: reversedTies,
+			want:  float64(2),
+		},
+		{
+			name:  "maxBy keeps earliest tied record",
+			query: "maxBy(score)",
+			items: reversedTies,
+			want: core.Item{
+				"name":  "B",
+				"score": float64(2),
+			},
+		},
+		{
+			name:  "large mixed numbers reversed",
+			query: "max(score)",
+			items: sliceSource{
+				{"score": int64(9007199254740993)},
+				{"score": float64(9007199254740992)},
+			},
+			want: int64(9007199254740993),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			source := countTestSource{
+				source: tt.items,
+				exited: make(chan struct{}),
+			}
+
+			out := &recordingValueOutput{
+				sourceExited: source.exited,
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			err := Run(ctx, compilePlan(t, tt.query), source, out)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if !reflect.DeepEqual(out.value, tt.want) || out.valueWrites != 1 {
+				t.Fatalf("got value %#v with %d writes, want %#v with one write",
+					out.value, out.valueWrites, tt.want)
+			}
+
+			if out.kind != core.Value || out.begins != 1 || out.ends != 1 ||
+				len(out.items) != 0 {
+				t.Fatalf("unexpected output lifecycle: %+v", out)
+			}
+		})
+	}
+}
+
+func TestRunExtremaEvaluatesKeyOncePerRecord(t *testing.T) {
+	tests := []struct {
+		name string
+		kind core.TerminalKind
+	}{
+		{
+			name: "max",
+			kind: core.Max,
+		},
+		{
+			name: "maxBy",
+			kind: core.MaxBy,
+		},
+		{
+			name: "min",
+			kind: core.Min,
+		},
+		{
+			name: "minBy",
+			kind: core.MinBy,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := make(map[int64]int)
+			key := func(item core.Item) (any, error) {
+				id := item["id"].(int64)
+				calls[id]++
+				return item["score"], nil
+			}
+
+			plan := core.NewTerminalPlan(nil, core.Terminal{
+				Kind: tt.kind,
+				Key:  key,
+			})
+
+			source := countTestSource{
+				source: sliceSource{
+					{
+						"id":    int64(1),
+						"score": int64(3),
+					},
+					{
+						"id":    int64(2),
+						"score": int64(1),
+					},
+					{
+						"id":    int64(3),
+						"score": int64(2),
+					},
+				},
+				exited: make(chan struct{}),
+			}
+
+			out := &recordingValueOutput{
+				sourceExited: source.exited,
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			err := Run(ctx, plan, source, out)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			want := map[int64]int{
+				1: 1,
+				2: 1,
+				3: 1,
+			}
+
+			if !reflect.DeepEqual(calls, want) {
+				t.Fatalf("got key calls %v, want %v", calls, want)
+			}
+
+			if out.valueWrites != 1 || out.ends != 1 {
+				t.Fatalf("unexpected output lifecycle: %+v", out)
+			}
+		})
+	}
+}
+
+func TestRunExtremaInvalidKeys(t *testing.T) {
+	tests := []struct {
+		name           string
+		items          sliceSource
+		wantRecord     int64
+		wantExpression bool
+	}{
+		{
+			name: "missing field",
+			items: sliceSource{
+				{"id": int64(1)},
+			},
+			wantRecord:     1,
+			wantExpression: true,
+		},
+		{
+			name: "null",
+			items: sliceSource{
+				{"score": nil},
+			},
+			wantRecord: 1,
+		},
+		{
+			name: "boolean",
+			items: sliceSource{
+				{"score": true},
+			},
+			wantRecord: 1,
+		},
+		{
+			name: "array",
+			items: sliceSource{
+				{"score": []any{}},
+			},
+			wantRecord: 1,
+		},
+		{
+			name: "object",
+			items: sliceSource{
+				{"score": map[string]any{}},
+			},
+			wantRecord: 1,
+		},
+		{
+			name: "mixed families",
+			items: sliceSource{
+				{"score": int64(1)},
+				{"score": "two"},
+			},
+			wantRecord: 2,
+		},
+		{
+			name: "mixed families reversed",
+			items: sliceSource{
+				{"score": "one"},
+				{"score": int64(2)},
+			},
+			wantRecord: 2,
+		},
+		{
+			name:           "NaN",
+			items:          sliceSource{{"score": math.NaN()}},
+			wantRecord:     1,
+			wantExpression: true,
+		},
+		{
+			name:           "infinity",
+			items:          sliceSource{{"score": math.Inf(1)}},
+			wantRecord:     1,
+			wantExpression: true,
+		},
+	}
+
+	for _, terminal := range []string{"min", "max", "minBy", "maxBy"} {
+		for _, tt := range tests {
+			t.Run(terminal+"/"+tt.name, func(t *testing.T) {
+				query := "skip(1)." + terminal + "(score)"
+				items := append(sliceSource{{"id": int64(0)}}, tt.items...)
+
+				source := countTestSource{
+					source: items,
+					exited: make(chan struct{}),
+				}
+
+				out := &recordingValueOutput{
+					sourceExited: source.exited,
+				}
+
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+
+				err := Run(ctx, compilePlan(t, query), source, out)
+
+				var runErr *Error
+				if !errors.As(err, &runErr) {
+					t.Fatalf("got error %v, want *Error", err)
+				}
+
+				if runErr.Phase != "evaluate" ||
+					runErr.Stage != terminal ||
+					runErr.StageIndex != 2 ||
+					runErr.Record != tt.wantRecord ||
+					runErr.Span == nil {
+					t.Fatalf("unexpected error context: %+v", runErr)
+				}
+
+				highlight := terminal + "(score)"
+				if tt.wantExpression {
+					highlight = "score"
+				}
+
+				start := strings.Index(query, highlight)
+				if runErr.Span.Start.Offset != start ||
+					runErr.Span.End.Offset != start+len(highlight) {
+					t.Fatalf("unexpected error span: %+v", runErr.Span)
+				}
+
+				if out.begins != 1 || out.valueWrites != 0 || out.ends != 0 {
+					t.Fatalf("unexpected output lifecycle: %+v", out)
+				}
+
+				select {
+				case <-source.exited:
+				default:
+					t.Fatal("source has not exited after Run")
+				}
+			})
+		}
+	}
+}
+
+func TestRunExtremaPreservesKeyError(t *testing.T) {
+	for _, name := range []string{"min", "max", "minBy", "maxBy"} {
+		t.Run(name, func(t *testing.T) {
+			cause := errors.New("key evaluation failed")
+			compiled := compilePlan(t, "skip(1)."+name+"(id)")
+
+			terminal, ok := compiled.Terminal()
+			if !ok {
+				t.Fatal("terminal missing")
+			}
+
+			terminal.Key = func(item core.Item) (any, error) {
+				if item["id"] == int64(2) {
+					return nil, cause
+				}
+				return item["id"], nil
+			}
+
+			plan := core.NewTerminalPlan(compiled.Steps(), terminal)
+			source := countTestSource{
+				source: sliceSource{
+					{"id": int64(0)},
+					{"id": int64(1)},
+					{"id": int64(2)},
+				},
+				exited: make(chan struct{}),
+			}
+
+			out := &recordingValueOutput{
+				sourceExited: source.exited,
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			err := Run(ctx, plan, source, out)
+			if !errors.Is(err, cause) {
+				t.Fatalf("got error %v, want %v", err, cause)
+			}
+
+			var runErr *Error
+			if !errors.As(err, &runErr) ||
+				runErr.Phase != "evaluate" ||
+				runErr.Stage != name ||
+				runErr.StageIndex != 2 ||
+				runErr.Record != 2 ||
+				runErr.Span == nil ||
+				*runErr.Span != terminal.Span {
+				t.Fatalf("unexpected error context: %+v", runErr)
+			}
+
+			if out.begins != 1 || out.valueWrites != 0 || out.ends != 0 {
+				t.Fatalf("unexpected output lifecycle: %+v", out)
+			}
+
+			select {
+			case <-source.exited:
+			default:
+				t.Fatal("source has not exited after Run")
+			}
+		})
+	}
+}
+
+func TestRunExtremaPropagatesLateSourceFailure(t *testing.T) {
+	for _, terminal := range []string{"min", "max", "minBy", "maxBy"} {
+		t.Run(terminal, func(t *testing.T) {
+			cause := errors.New("source failed after one record")
+			source := afterItemFailureSource{
+				cause:  cause,
+				exited: make(chan struct{}),
+			}
+
+			out := &recordingValueOutput{
+				sourceExited: source.exited,
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			query := terminal + "(id)"
+			err := Run(ctx, compilePlan(t, query), source, out)
+			if !errors.Is(err, cause) {
+				t.Fatalf("got error %v, want %v", err, cause)
+			}
+
+			if out.begins != 1 || out.valueWrites != 0 || out.ends != 0 {
+				t.Fatalf("unexpected output lifecycle: %+v", out)
+			}
+
+			select {
+			case <-source.exited:
+			default:
+				t.Fatal("source has not exited after Run")
+			}
+		})
+	}
+}
+
 func TestRunFilterAfterProjection(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
@@ -1129,62 +1624,6 @@ func TestRunFirstLast(t *testing.T) {
 			if out.kind != core.Value || out.begins != 1 || out.ends != 1 ||
 				len(out.items) != 0 {
 				t.Fatalf("unexpected output lifecycle: %+v", out)
-			}
-		})
-	}
-}
-
-func TestRunFirstLastCancellationDuringCollection(t *testing.T) {
-	for _, query := range []string{"first()", "last()"} {
-		t.Run(query, func(t *testing.T) {
-			testCtx, timeout := context.WithTimeout(t.Context(), 5*time.Second)
-			defer timeout()
-
-			ctx, cancel := context.WithCancel(testCtx)
-			defer cancel()
-
-			source := blockingSource{
-				started: make(chan struct{}),
-				exited:  make(chan struct{}),
-			}
-
-			out := &recordingValueOutput{
-				sourceExited: source.exited,
-			}
-
-			plan := compilePlan(t, query)
-			done := make(chan error, 1)
-
-			go func() {
-				done <- Run(ctx, plan, source, out)
-			}()
-
-			select {
-			case <-source.started:
-			case <-testCtx.Done():
-				t.Fatalf("waiting for source: %v", testCtx.Err())
-			}
-
-			cancel()
-
-			select {
-			case err := <-done:
-				if !errors.Is(err, context.Canceled) {
-					t.Fatalf("got error %v, want context.Canceled", err)
-				}
-
-			case <-testCtx.Done():
-				t.Fatalf("waiting for Run: %v", testCtx.Err())
-			}
-
-			if out.begins != 1 || out.valueWrites != 0 || out.ends != 0 {
-				t.Fatalf("unexpected output lifecycle: %+v", out)
-			}
-
-			select {
-			case <-source.exited:
-			default:
-				t.Fatal("source has not exited after Run")
 			}
 		})
 	}
@@ -1827,6 +2266,22 @@ func TestRunRejectsInvalidPlans(t *testing.T) {
 				Key:  evaluate,
 			}),
 		},
+		{
+			name: "min without key",
+			plan: core.NewTerminalPlan(nil, core.Terminal{Kind: core.Min}),
+		},
+		{
+			name: "max without key",
+			plan: core.NewTerminalPlan(nil, core.Terminal{Kind: core.Max}),
+		},
+		{
+			name: "minBy without key",
+			plan: core.NewTerminalPlan(nil, core.Terminal{Kind: core.MinBy}),
+		},
+		{
+			name: "maxBy without key",
+			plan: core.NewTerminalPlan(nil, core.Terminal{Kind: core.MaxBy}),
+		},
 	}
 
 	for _, tt := range tests {
@@ -1996,8 +2451,79 @@ func TestRunSourceFailureDemand(t *testing.T) {
 	}
 }
 
+func TestRunTerminalCancellationDuringCollection(t *testing.T) {
+	for _, query := range []string{
+		"first()",
+		"last()",
+		"min(id)",
+		"max(id)",
+		"minBy(id)",
+		"maxBy(id)",
+	} {
+		t.Run(query, func(t *testing.T) {
+			testCtx, timeout := context.WithTimeout(t.Context(), 5*time.Second)
+			defer timeout()
+
+			ctx, cancel := context.WithCancel(testCtx)
+			defer cancel()
+
+			source := blockingSource{
+				started: make(chan struct{}),
+				exited:  make(chan struct{}),
+			}
+
+			out := &recordingValueOutput{
+				sourceExited: source.exited,
+			}
+
+			plan := compilePlan(t, query)
+			done := make(chan error, 1)
+
+			go func() {
+				done <- Run(ctx, plan, source, out)
+			}()
+
+			select {
+			case <-source.started:
+			case <-testCtx.Done():
+				t.Fatalf("waiting for source: %v", testCtx.Err())
+			}
+
+			cancel()
+
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("got error %v, want context.Canceled", err)
+				}
+
+			case <-testCtx.Done():
+				t.Fatalf("waiting for Run: %v", testCtx.Err())
+			}
+
+			if out.begins != 1 || out.valueWrites != 0 || out.ends != 0 {
+				t.Fatalf("unexpected output lifecycle: %+v", out)
+			}
+
+			select {
+			case <-source.exited:
+			default:
+				t.Fatal("source has not exited after Run")
+			}
+		})
+	}
+}
+
 func TestRunTerminalCancellationDuringValueWrite(t *testing.T) {
-	for _, query := range []string{"count()", "first()", "last()"} {
+	for _, query := range []string{
+		"count()",
+		"first()",
+		"last()",
+		"max(id)",
+		"maxBy(id)",
+		"min(id)",
+		"minBy(id)",
+	} {
 		t.Run(query, func(t *testing.T) {
 			testCtx, timeout := context.WithTimeout(t.Context(), 5*time.Second)
 			defer timeout()
@@ -2064,6 +2590,22 @@ func TestRunTerminalOutputFailures(t *testing.T) {
 		},
 		{
 			query: "last()",
+			want:  core.Item{"id": int64(1)},
+		},
+		{
+			query: "max(id)",
+			want:  int64(1),
+		},
+		{
+			query: "maxBy(id)",
+			want:  core.Item{"id": int64(1)},
+		},
+		{
+			query: "min(id)",
+			want:  int64(1),
+		},
+		{
+			query: "minBy(id)",
 			want:  core.Item{"id": int64(1)},
 		},
 	}

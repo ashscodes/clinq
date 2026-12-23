@@ -215,70 +215,6 @@ func TestCLIFirstExitsWhileStdinRemainsOpen(t *testing.T) {
 	}
 }
 
-func TestRunFirstLastLateInputFailure(t *testing.T) {
-	tests := []struct {
-		query      string
-		wantCode   int
-		wantStdout string
-	}{
-		{
-			query:      "first()",
-			wantStdout: "{\"id\":1}\n",
-		},
-		{
-			query:    "last()",
-			wantCode: 1,
-		},
-	}
-
-	outputs := []struct {
-		name string
-		args []string
-	}{
-		{name: "JSON"},
-		{
-			name: "JSONL",
-			args: []string{"--output", "jsonl"},
-		},
-	}
-
-	for _, tt := range tests {
-		for _, output := range outputs {
-			t.Run(tt.query+"/"+output.name, func(t *testing.T) {
-				args := append([]string{}, output.args...)
-				args = append(args, tt.query)
-
-				var stdout bytes.Buffer
-				var stderr bytes.Buffer
-
-				code := run(
-					t.Context(),
-					args,
-					strings.NewReader("{\"id\":1}\n{\"id\":\n"),
-					&stdout,
-					&stderr)
-
-				if code != tt.wantCode {
-					t.Fatalf("got exit code %d, want %d; stderr: %s",
-						code, tt.wantCode, stderr.String())
-				}
-
-				if stdout.String() != tt.wantStdout {
-					t.Fatalf("got stdout %q, want %q", stdout.String(), tt.wantStdout)
-				}
-
-				if tt.wantCode == 0 && stderr.Len() != 0 {
-					t.Fatalf("got stderr %q, want empty", stderr.String())
-				}
-
-				if tt.wantCode != 0 && !strings.Contains(stderr.String(), "input") {
-					t.Fatalf("got stderr %q, want input diagnostic", stderr.String())
-				}
-			})
-		}
-	}
-}
-
 func TestCLIInterruptsBlockedFullScan(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("os.Interrupt is not supported on Windows")
@@ -397,6 +333,70 @@ func TestCLIInterruptsBlockedFullScan(t *testing.T) {
 
 	if !bytes.Contains(stderrResult.data, []byte("context canceled")) {
 		t.Fatalf("got stderr %q, want cancellation diagnostic", stderrResult.data)
+	}
+}
+
+func TestCLINestedNumberRoundTrip(t *testing.T) {
+	executable := buildCLI(t)
+	tests := []struct {
+		name        string
+		input       string
+		query       string
+		wantNumber  string
+		directCheck bool
+	}{
+		{
+			name:       "large exponent",
+			input:      "{\"a\":1e20}\n",
+			query:      "where(true)",
+			wantNumber: "1e20",
+		},
+		{
+			name:        "integral-looking float",
+			input:       "{\"a\":1000000000000000128.0}\n",
+			query:       "where(a == 1000000000000000128.0)",
+			wantNumber:  "1000000000000000128.0",
+			directCheck: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			firstCode, secondCode, stdout, firstStderr, secondStderr :=
+				runCLINestedNumberPipeline(t, executable, tt.input, tt.query)
+
+			if firstCode != 0 {
+				t.Fatalf("first CLI exited %d; stderr: %s", firstCode, firstStderr)
+			}
+
+			if secondCode != 0 {
+				t.Fatalf("second CLI exited %d; stderr: %s", secondCode, secondStderr)
+			}
+
+			if firstStderr != "" || secondStderr != "" {
+				t.Fatalf("got first stderr %q and second stderr %q, want both empty",
+					firstStderr, secondStderr)
+			}
+
+			assertJSONLFloatField(t, stdout, tt.wantNumber)
+
+			if tt.directCheck {
+				code, directOutput, stderr := runCLIExecutable(
+					t,
+					executable,
+					[]string{"--output", "jsonl", tt.query},
+					tt.input)
+
+				if code != 0 {
+					t.Fatalf("direct predicate exited %d; stderr: %s", code, stderr)
+				}
+
+				assertJSONLFloatField(t, directOutput, tt.wantNumber)
+				if stderr != "" {
+					t.Fatalf("got direct predicate stderr %q, want empty", stderr)
+				}
+			}
+		})
 	}
 }
 
@@ -844,91 +844,6 @@ func TestRunEvaluationErrorIncludesStageAndRecord(t *testing.T) {
 	}
 }
 
-func TestRunFirstLastOutputFormats(t *testing.T) {
-	terminals := []struct {
-		query string
-		want  string
-	}{
-		{
-			query: "first()",
-			want:  "{\"id\":1}\n",
-		},
-		{
-			query: "last()",
-			want:  "{\"id\":2}\n",
-		},
-	}
-
-	inputs := []struct {
-		name  string
-		input string
-		empty bool
-	}{
-		{
-			name:  "JSON",
-			input: `[{"id":1},{"id":2}]`,
-		},
-		{
-			name:  "JSONL",
-			input: "{\"id\":1}\n{\"id\":2}\n",
-		},
-		{
-			name:  "empty",
-			empty: true,
-		},
-	}
-
-	outputs := []struct {
-		name string
-		args []string
-	}{
-		{name: "JSON"},
-		{
-			name: "JSONL",
-			args: []string{"--output", "jsonl"},
-		},
-	}
-
-	for _, terminal := range terminals {
-		for _, input := range inputs {
-			for _, output := range outputs {
-				name := terminal.query + "/" + input.name + "/" + output.name
-				t.Run(name, func(t *testing.T) {
-					args := append([]string{}, output.args...)
-					args = append(args, terminal.query)
-
-					want := terminal.want
-					if input.empty {
-						want = "null\n"
-					}
-
-					var stdout bytes.Buffer
-					var stderr bytes.Buffer
-
-					code := run(
-						t.Context(),
-						args,
-						strings.NewReader(input.input),
-						&stdout,
-						&stderr)
-
-					if code != 0 {
-						t.Fatalf("got exit code %d, want 0; stderr: %s", code, stderr.String())
-					}
-
-					if stdout.String() != want {
-						t.Fatalf("got stdout %q, want %q", stdout.String(), want)
-					}
-
-					if stderr.Len() != 0 {
-						t.Fatalf("got stderr %q, want empty", stderr.String())
-					}
-				})
-			}
-		}
-	}
-}
-
 func TestRunHelpAndInvalidArguments(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -1062,6 +977,107 @@ func TestRunMalformedSecondJSONLRecordReturnsPartialJSON(t *testing.T) {
 	}
 }
 
+func TestRunNullableTerminalOutputFormats(t *testing.T) {
+	terminals := []struct {
+		query string
+		want  string
+	}{
+		{
+			query: "first()",
+			want:  "{\"id\":1}\n",
+		},
+		{
+			query: "last()",
+			want:  "{\"id\":2}\n",
+		},
+		{
+			query: "max(id)",
+			want:  "2\n",
+		},
+		{
+			query: "maxBy(id)",
+			want:  "{\"id\":2}\n",
+		},
+		{
+			query: "min(id)",
+			want:  "1\n",
+		},
+		{
+			query: "minBy(id)",
+			want:  "{\"id\":1}\n",
+		},
+	}
+
+	inputs := []struct {
+		name  string
+		input string
+		empty bool
+	}{
+		{
+			name:  "JSON",
+			input: `[{"id":1},{"id":2}]`,
+		},
+		{
+			name:  "JSONL",
+			input: "{\"id\":1}\n{\"id\":2}\n",
+		},
+		{
+			name:  "empty",
+			empty: true,
+		},
+	}
+
+	outputs := []struct {
+		name string
+		args []string
+	}{
+		{name: "JSON"},
+		{
+			name: "JSONL",
+			args: []string{"--output", "jsonl"},
+		},
+	}
+
+	for _, terminal := range terminals {
+		for _, input := range inputs {
+			for _, output := range outputs {
+				name := terminal.query + "/" + input.name + "/" + output.name
+				t.Run(name, func(t *testing.T) {
+					args := append([]string{}, output.args...)
+					args = append(args, terminal.query)
+
+					want := terminal.want
+					if input.empty {
+						want = "null\n"
+					}
+
+					var stdout bytes.Buffer
+					var stderr bytes.Buffer
+
+					code := run(
+						t.Context(),
+						args,
+						strings.NewReader(input.input),
+						&stdout,
+						&stderr)
+
+					if code != 0 {
+						t.Fatalf("got exit code %d, want 0; stderr: %s", code, stderr.String())
+					}
+
+					if stdout.String() != want {
+						t.Fatalf("got stdout %q, want %q", stdout.String(), want)
+					}
+
+					if stderr.Len() != 0 {
+						t.Fatalf("got stderr %q, want empty", stderr.String())
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestRunOutputWriterFailureReturnsOne(t *testing.T) {
 	stdin := strings.NewReader(`[{"name":"Alice"}]`)
 	stdout := &failureWriter{
@@ -1187,67 +1203,83 @@ func TestRunSuccessfulOutputFormats(t *testing.T) {
 	}
 }
 
-func TestCLINestedNumberRoundTrip(t *testing.T) {
-	executable := buildCLI(t)
+func TestRunTerminalLateInputFailure(t *testing.T) {
 	tests := []struct {
-		name        string
-		input       string
-		query       string
-		wantNumber  string
-		directCheck bool
+		query      string
+		wantCode   int
+		wantStdout string
 	}{
 		{
-			name:       "large exponent",
-			input:      "{\"a\":1e20}\n",
-			query:      "where(true)",
-			wantNumber: "1e20",
+			query:      "first()",
+			wantStdout: "{\"id\":1}\n",
 		},
 		{
-			name:        "integral-looking float",
-			input:       "{\"a\":1000000000000000128.0}\n",
-			query:       "where(a == 1000000000000000128.0)",
-			wantNumber:  "1000000000000000128.0",
-			directCheck: true,
+			query:    "last()",
+			wantCode: 1,
+		},
+		{
+			query:    "max(id)",
+			wantCode: 1,
+		},
+		{
+			query:    "maxBy(id)",
+			wantCode: 1,
+		},
+		{
+			query:    "min(id)",
+			wantCode: 1,
+		},
+		{
+			query:    "minBy(id)",
+			wantCode: 1,
+		},
+	}
+
+	outputs := []struct {
+		name string
+		args []string
+	}{
+		{name: "JSON"},
+		{
+			name: "JSONL",
+			args: []string{"--output", "jsonl"},
 		},
 	}
 
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			firstCode, secondCode, stdout, firstStderr, secondStderr :=
-				runCLINestedNumberPipeline(t, executable, tt.input, tt.query)
+		for _, output := range outputs {
+			t.Run(tt.query+"/"+output.name, func(t *testing.T) {
+				args := append([]string{}, output.args...)
+				args = append(args, tt.query)
 
-			if firstCode != 0 {
-				t.Fatalf("first CLI exited %d; stderr: %s", firstCode, firstStderr)
-			}
+				var stdout bytes.Buffer
+				var stderr bytes.Buffer
 
-			if secondCode != 0 {
-				t.Fatalf("second CLI exited %d; stderr: %s", secondCode, secondStderr)
-			}
+				code := run(
+					t.Context(),
+					args,
+					strings.NewReader("{\"id\":1}\n{\"id\":\n"),
+					&stdout,
+					&stderr)
 
-			if firstStderr != "" || secondStderr != "" {
-				t.Fatalf("got first stderr %q and second stderr %q, want both empty",
-					firstStderr, secondStderr)
-			}
-
-			assertJSONLFloatField(t, stdout, tt.wantNumber)
-
-			if tt.directCheck {
-				code, directOutput, stderr := runCLIExecutable(
-					t,
-					executable,
-					[]string{"--output", "jsonl", tt.query},
-					tt.input)
-
-				if code != 0 {
-					t.Fatalf("direct predicate exited %d; stderr: %s", code, stderr)
+				if code != tt.wantCode {
+					t.Fatalf("got exit code %d, want %d; stderr: %s",
+						code, tt.wantCode, stderr.String())
 				}
 
-				assertJSONLFloatField(t, directOutput, tt.wantNumber)
-				if stderr != "" {
-					t.Fatalf("got direct predicate stderr %q, want empty", stderr)
+				if stdout.String() != tt.wantStdout {
+					t.Fatalf("got stdout %q, want %q", stdout.String(), tt.wantStdout)
 				}
-			}
-		})
+
+				if tt.wantCode == 0 && stderr.Len() != 0 {
+					t.Fatalf("got stderr %q, want empty", stderr.String())
+				}
+
+				if tt.wantCode != 0 && !strings.Contains(stderr.String(), "input") {
+					t.Fatalf("got stderr %q, want input diagnostic", stderr.String())
+				}
+			})
+		}
 	}
 }
 

@@ -41,11 +41,15 @@ See the [performance measurements](performance.md) for the cost of adding stages
 
 ## Returning a single value
 
-The compiler treats `count()`, `first()` and `last()` as terminal operations. Each finishes the query with one value. Used alone, they read directly from the source. After a stage such as `where(active)`, they see only the matching records.
+A terminal operation finishes the query with one value. The compiler keeps these operations separate from stages that pass records along. Used alone, they read directly from the source. After a stage such as `where(active)`, they see only the matching records.
 
 - `count()` keeps a running total and returns zero for empty input.
 - `first()` stops earlier stages as soon as it receives a record. The executor keeps the output open so it can write that record.
 - `last()` keeps just the most recent record until its input ends. For example, `take(2).last()` can finish as soon as the second record arrives.
+- `min` and `max` keep the smallest or largest value seen so far.
+- `minBy` and `maxBy` also keep the record that produced that value.
+
+For all four minimum and maximum operations, the [executor](../internal/executor/terminal.go) evaluates the expression once per record and checks the first value even if it is the only one. It uses the [same comparison rules](../internal/eval/operator.go) as `<` and `>`, so equal values leave the first match in place. Each makes one pass and use constant extra space as the record count grows.
 
 In Go, `query.ResultKind()` tells you what your output will receive before you run the query.
 
@@ -54,7 +58,7 @@ In Go, `query.ResultKind()` tells you what your output will receive before you r
 | `clinq.Records` | The executor calls `WriteItem` for each record as it arrives. |
 | `clinq.Value` | The executor waits for all workers to finish, then calls `WriteValue` once. |
 
-For `count()`, the value is an `int64`. For `first()` and `last()`, it is a `clinq.Item` or `nil` if no records reach that stage.
+`count()` returns an `int64`. `min` and `max` return an `int64`, `float64` or `string`. `first()`, `last()`, `minBy` and `maxBy` return a `clinq.Item`. On empty input, `count()` returns zero and the others return `nil`.
 
 Both paths finish with `End` on success. If a terminal encounters an error while reading records, the executor skips both `WriteValue` and `End`.
 

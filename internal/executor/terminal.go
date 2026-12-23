@@ -3,9 +3,11 @@ package executor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 
 	"github.com/ashscodes/clinq/internal/core"
+	"github.com/ashscodes/clinq/internal/eval"
 )
 
 // consumeCount counts all records in the stream, preserving upstream errors.
@@ -33,6 +35,103 @@ func consumeCount(
 		count, err = incrementCount(count)
 		if err != nil {
 			return 0, evaluationError(err, "count", stageIndex, 0, terminal.Span)
+		}
+	}
+}
+
+// consumeExtrema finds the smallest or largest key in the stream.
+//
+// min and max return the key itself, while minBy and maxBy return the record
+// containing the winning key. If multiple keys are equal, the first occurrence
+// wins.
+//
+// An empty stream returns nil.
+func consumeExtrema(
+	ctx context.Context,
+	input stream,
+	terminal core.Terminal,
+	stageIndex int) (any, error) {
+	var name string
+	var minimum bool
+	var returnRecord bool
+
+	switch terminal.Kind {
+	case core.Max:
+		name = "max"
+
+	case core.MaxBy:
+		name = "maxBy"
+		returnRecord = true
+
+	case core.Min:
+		name = "min"
+		minimum = true
+
+	case core.MinBy:
+		name = "minBy"
+		minimum = true
+		returnRecord = true
+
+	default:
+		return nil, fmt.Errorf("unsupported terminal kind %v", terminal.Kind)
+	}
+
+	var bestKey any
+	var bestItem core.Item
+	var found bool
+	var record int64
+
+	for {
+		result, open, err := receive(ctx, input.events)
+		if err != nil {
+			return nil, err
+		}
+
+		if !open {
+			if !found {
+				return nil, nil
+			}
+
+			if returnRecord {
+				return bestItem, nil
+			}
+			return bestKey, nil
+		}
+
+		if result.err != nil {
+			return nil, result.err
+		}
+
+		record++
+		key, err := terminal.Key(result.item)
+		if err != nil {
+			return nil, evaluationError(err, name, stageIndex, record, terminal.Span)
+		}
+
+		if !found {
+			err = eval.ValidateOrdered(key)
+			if err != nil {
+				return nil, evaluationError(err, name, stageIndex, record, terminal.Span)
+			}
+
+			bestKey = key
+			if returnRecord {
+				bestItem = result.item
+			}
+			found = true
+			continue
+		}
+
+		order, err := eval.CompareOrdered(key, bestKey)
+		if err != nil {
+			return nil, evaluationError(err, name, stageIndex, record, terminal.Span)
+		}
+
+		if (minimum && order < 0) || (!minimum && order > 0) {
+			bestKey = key
+			if returnRecord {
+				bestItem = result.item
+			}
 		}
 	}
 }

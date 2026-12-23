@@ -6,6 +6,34 @@ import (
 	"strings"
 )
 
+// CompareOrdered compares two numbers or two strings. Numbers are compared
+// without losing precision, and strings are compared lexicographically by their
+// UTF-8 bytes.
+//
+// It returns -1 if left is smaller, 0 if the values are equal, and 1 if left is
+// greater.
+func CompareOrdered(left, right any) (int, error) {
+	err := validateValue(left)
+	if err != nil {
+		return 0, fmt.Errorf("invalid left operand: %w", err)
+	}
+
+	err = validateValue(right)
+	if err != nil {
+		return 0, fmt.Errorf("invalid right operand: %w", err)
+	}
+
+	leftText, isString := left.(string)
+	if isString {
+		rightText, ok := right.(string)
+		if !ok {
+			return 0, fmt.Errorf("cannot compare %T with %T", left, right)
+		}
+		return strings.Compare(leftText, rightText), nil
+	}
+	return CompareNumbers(left, right)
+}
+
 // Equal reports whether two scalar values are equal. Integers and
 // floating-point numbers are compared numerically. Objects and arrays cannot be
 // compared for equality.
@@ -20,7 +48,7 @@ func Equal(left, right any) (any, error) {
 // Greater reports whether left is greater than right. Both operands must be
 // numbers or both must be strings.
 func Greater(left, right any) (any, error) {
-	order, err := compareOrdered(left, right)
+	order, err := CompareOrdered(left, right)
 	if err != nil {
 		return nil, err
 	}
@@ -30,7 +58,7 @@ func Greater(left, right any) (any, error) {
 // GreaterEqual reports whether left is greater than or equal to right. Both
 // operands must be numbers or both must be strings.
 func GreaterEqual(left, right any) (any, error) {
-	order, err := compareOrdered(left, right)
+	order, err := CompareOrdered(left, right)
 	if err != nil {
 		return nil, err
 	}
@@ -40,7 +68,7 @@ func GreaterEqual(left, right any) (any, error) {
 // Less reports whether left is less than right. Both operands must be numbers
 // or both must be strings.
 func Less(left, right any) (any, error) {
-	order, err := compareOrdered(left, right)
+	order, err := CompareOrdered(left, right)
 	if err != nil {
 		return nil, err
 	}
@@ -50,7 +78,7 @@ func Less(left, right any) (any, error) {
 // LessEqual reports whether left is less than or equal to right. Both operands
 // must be numbers or both must be strings.
 func LessEqual(left, right any) (any, error) {
-	order, err := compareOrdered(left, right)
+	order, err := CompareOrdered(left, right)
 	if err != nil {
 		return nil, err
 	}
@@ -100,32 +128,21 @@ func NotEqual(left, right any) (any, error) {
 	return !equal, nil
 }
 
-// compareOrdered compares two numbers or two strings. Numbers are compared
-// without losing precision, and strings are compared lexicographically by their
-// UTF-8 bytes.
-//
-// It returns -1 if left is smaller, 0 if the values are equal, and 1 if left is
-// greater.
-func compareOrdered(left, right any) (int, error) {
-	err := validateValue(left)
+// ValidateOrdered checks whether a value can be used for ordering. Only
+// integers, finite floating-point numbers and valid UTF-8 strings are
+// supported.
+func ValidateOrdered(value any) error {
+	err := validateValue(value)
 	if err != nil {
-		return 0, fmt.Errorf("invalid left operand: %w", err)
+		return err
 	}
 
-	err = validateValue(right)
-	if err != nil {
-		return 0, fmt.Errorf("invalid right operand: %w", err)
+	switch value.(type) {
+	case int64, float64, string:
+		return nil
+	default:
+		return fmt.Errorf("cannot order %T", value)
 	}
-
-	leftText, isString := left.(string)
-	if isString {
-		rightText, ok := right.(string)
-		if !ok {
-			return 0, fmt.Errorf("cannot compare %T with %T", left, right)
-		}
-		return strings.Compare(leftText, rightText), nil
-	}
-	return CompareNumbers(left, right)
 }
 
 // equalScalars compares two scalar values for equality.

@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ashscodes/clinq/internal/core"
 	"github.com/ashscodes/clinq/internal/eval"
@@ -45,6 +47,14 @@ var fuzzStages = []string{
 	"skip(9223372036854775807)",
 }
 
+type referenceExtremaResult struct {
+	failure    *referenceFailure
+	invalidKey bool
+	missingKey bool
+	record     int64
+	value      any
+}
+
 type referenceFailure struct {
 	category   string
 	cause      error
@@ -60,6 +70,11 @@ func (e *referenceFailure) Error() string {
 
 func (e *referenceFailure) Unwrap() error {
 	return e.cause
+}
+
+type referenceOrderedKey struct {
+	number *big.Rat
+	text   string
 }
 
 type referenceResult struct {
@@ -243,6 +258,151 @@ func FuzzCountRun(f *testing.F) {
 	})
 }
 
+func FuzzExtremaRun(f *testing.F) {
+	f.Add([]byte{}, []byte{}, byte(0))
+	f.Add([]byte{0, 1}, []byte{}, byte(0))
+	f.Add([]byte{2, 3}, []byte{}, byte(1))
+	f.Add([]byte{0, 5}, []byte{}, byte(2))
+	f.Add([]byte{0, 2}, []byte{4}, byte(3))
+
+	terminals := []struct {
+		name         string
+		minimum      bool
+		returnRecord bool
+	}{
+		{
+			name:    "min",
+			minimum: true,
+		},
+		{
+			name: "max",
+		},
+		{
+			name:         "minBy",
+			minimum:      true,
+			returnRecord: true,
+		},
+		{
+			name:         "maxBy",
+			returnRecord: true,
+		},
+	}
+
+	f.Fuzz(func(t *testing.T, rows, stages []byte, choice byte) {
+		if len(rows) > 32 {
+			rows = rows[:32]
+		}
+
+		if len(stages) > 8 {
+			stages = stages[:8]
+		}
+
+		operation := terminals[int(choice)%len(terminals)]
+		query := operation.name + "(score)"
+		if len(stages) > 0 {
+			query = fuzzQuery(stages) + "." + query
+		}
+
+		plan := compilePlan(t, query)
+		modelItems := fuzzExtremaItems(rows)
+		runItems := fuzzExtremaItems(rows)
+
+		want := runReferenceExtrema(
+			plan.Steps(),
+			modelItems,
+			operation.minimum,
+			operation.returnRecord)
+
+		source := countTestSource{
+			source: sliceSource(runItems),
+			exited: make(chan struct{}),
+		}
+
+		out := &recordingValueOutput{
+			sourceExited: source.exited,
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		err := Run(ctx, plan, source, out)
+
+		if !reflect.DeepEqual(runItems, modelItems) {
+			t.Fatal("Run mutated its input records")
+		}
+
+		if out.kind != core.Value || out.begins != 1 || len(out.items) != 0 {
+			t.Fatalf("unexpected output startup: %+v", out)
+		}
+
+		select {
+		case <-source.exited:
+		default:
+			t.Fatal("source has not exited after Run")
+		}
+
+		if want.failure == nil && !want.invalidKey && !want.missingKey {
+			if err != nil {
+				t.Fatalf("Run returned unexpected error: %v", err)
+			}
+
+			if !reflect.DeepEqual(out.value, want.value) ||
+				out.valueWrites != 1 || out.ends != 1 {
+				t.Fatalf("got output %+v, want value %#v", out, want.value)
+			}
+			return
+		}
+
+		if out.valueWrites != 0 || out.ends != 0 {
+			t.Fatalf("wrote or finalized a value after failure: %+v", out)
+		}
+
+		var runErr *Error
+		if !errors.As(err, &runErr) {
+			t.Fatalf("got error %v, want *Error", err)
+		}
+
+		if want.failure != nil {
+			if want.failure.category == "model" {
+				t.Fatalf("reference model failed: %v", want.failure)
+			}
+
+			if runErr.Phase != "evaluate" ||
+				runErr.Stage != want.failure.stage ||
+				runErr.StageIndex != want.failure.stageIndex ||
+				runErr.Record != want.failure.record ||
+				runErr.Span == nil ||
+				*runErr.Span != want.failure.span {
+				t.Fatalf("unexpected transformation error: %+v", runErr)
+			}
+			return
+		}
+
+		if runErr.Phase != "evaluate" ||
+			runErr.Stage != operation.name ||
+			runErr.StageIndex != len(plan.Steps())+1 ||
+			runErr.Record != want.record ||
+			runErr.Span == nil {
+			t.Fatalf("unexpected terminal error: %+v", runErr)
+		}
+
+		terminal, ok := plan.Terminal()
+		if !ok {
+			t.Fatal("terminal missing")
+		}
+
+		if want.missingKey {
+			start := strings.LastIndex(query, "score")
+			if runErr.Span.Start.Offset != start ||
+				runErr.Span.End.Offset != start+len("score") {
+				t.Fatalf("unexpected missing-key span: %+v", runErr.Span)
+			}
+		} else if *runErr.Span != terminal.Span {
+			t.Fatalf("unexpected invalid-key span: %+v", runErr.Span)
+		}
+	})
+}
+
 func FuzzFirstLastRun(f *testing.F) {
 	f.Add([]byte{}, []byte{}, true)
 	f.Add([]byte{}, []byte{}, false)
@@ -408,6 +568,140 @@ func FuzzRun(f *testing.F) {
 			t.Fatal("Run mutated its input records")
 		}
 	})
+}
+
+func TestReferenceExtrema(t *testing.T) {
+	tests := []struct {
+		name         string
+		query        string
+		items        []core.Item
+		minimum      bool
+		returnRecord bool
+		want         any
+		wantStage    string
+		wantRecord   int64
+		missingKey   bool
+		invalidKey   bool
+	}{
+		{
+			name:    "empty",
+			query:   "min(score)",
+			minimum: true,
+		},
+		{
+			name:    "mixed numeric tie keeps first value",
+			query:   "min(score)",
+			minimum: true,
+			items: []core.Item{
+				{"score": float64(2)},
+				{"score": int64(2)},
+			},
+			want: float64(2),
+		},
+		{
+			name:  "large mixed numbers",
+			query: "max(score)",
+			items: []core.Item{
+				{"score": int64(9007199254740993)},
+				{"score": float64(9007199254740992)},
+			},
+			want: int64(9007199254740993),
+		},
+		{
+			name:         "maximum record",
+			query:        "maxBy(score)",
+			returnRecord: true,
+			items: []core.Item{
+				{
+					"name":  "A",
+					"score": int64(1),
+				},
+				{
+					"name":  "B",
+					"score": int64(2),
+				},
+			},
+			want: core.Item{
+				"name":  "B",
+				"score": int64(2),
+			},
+		},
+		{
+			name:    "invalid first key",
+			query:   "min(score)",
+			minimum: true,
+			items: []core.Item{
+				{"score": nil},
+			},
+			invalidKey: true,
+			wantRecord: 1,
+		},
+		{
+			name:  "mixed key families",
+			query: "max(score)",
+			items: []core.Item{
+				{"score": int64(1)},
+				{"score": "two"},
+			},
+			invalidKey: true,
+			wantRecord: 2,
+		},
+		{
+			name:    "key error before later projection error",
+			query:   "select(name).min(score)",
+			minimum: true,
+			items: []core.Item{
+				{"name": "A"},
+				{"score": int64(2)},
+			},
+			missingKey: true,
+			wantRecord: 1,
+		},
+		{
+			name:    "transformation error before key",
+			query:   "where(active).min(score)",
+			minimum: true,
+			items: []core.Item{
+				{"score": int64(1)},
+			},
+			wantStage:  "where",
+			wantRecord: 1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			plan := compilePlan(t, tt.query)
+			got := runReferenceExtrema(
+				plan.Steps(),
+				tt.items,
+				tt.minimum,
+				tt.returnRecord)
+
+			if tt.wantStage != "" {
+				if got.failure == nil ||
+					got.failure.stage != tt.wantStage ||
+					got.failure.record != tt.wantRecord {
+					t.Fatalf("unexpected reference failure: %+v", got.failure)
+				}
+				return
+			}
+
+			if got.failure != nil {
+				t.Fatalf("unexpected reference failure: %v", got.failure)
+			}
+
+			if got.missingKey != tt.missingKey ||
+				got.invalidKey != tt.invalidKey ||
+				got.record != tt.wantRecord {
+				t.Fatalf("unexpected reference result: %+v", got)
+			}
+
+			if !reflect.DeepEqual(got.value, tt.want) {
+				t.Fatalf("got value %#v, want %#v", got.value, tt.want)
+			}
+		})
+	}
 }
 
 func TestReferencePipeline(t *testing.T) {
@@ -594,6 +888,39 @@ func equalReferenceItems(left, right []core.Item) bool {
 	return true
 }
 
+func fuzzExtremaItems(rows []byte) []core.Item {
+	items := fuzzItems(rows)
+
+	for i, bits := range rows {
+		switch bits % 8 {
+		case 0:
+			items[i]["score"] = int64(bits >> 3)
+
+		case 1:
+			items[i]["score"] = float64(bits >> 3)
+
+		case 2:
+			items[i]["score"] = int64(9007199254740993)
+
+		case 3:
+			items[i]["score"] = float64(9007199254740992)
+
+		case 4:
+			items[i]["score"] = fmt.Sprintf("key-%d", bits>>3)
+
+		case 5:
+			items[i]["score"] = nil
+
+		case 6:
+			items[i]["score"] = true
+
+		case 7:
+			// Leave score missing.
+		}
+	}
+	return items
+}
+
 func fuzzItems(rows []byte) []core.Item {
 	items := make([]core.Item, len(rows))
 	for i, bits := range rows {
@@ -676,6 +1003,46 @@ func makeReferenceFailure(
 	}
 }
 
+func makeReferenceOrderedKey(value any) (referenceOrderedKey, bool) {
+	switch v := value.(type) {
+	case int64:
+		return referenceOrderedKey{number: new(big.Rat).SetInt64(v)}, true
+
+	case float64:
+		number := new(big.Rat).SetFloat64(v)
+		if number == nil {
+			return referenceOrderedKey{}, false
+		}
+		return referenceOrderedKey{number: number}, true
+
+	case string:
+		if !utf8.ValidString(v) {
+			return referenceOrderedKey{}, false
+		}
+		return referenceOrderedKey{text: v}, true
+
+	default:
+		return referenceOrderedKey{}, false
+	}
+}
+
+func newReferenceRunner(steps []core.Step, items []core.Item) referenceRunner {
+	runner := referenceRunner{
+		items:     items,
+		ordinals:  make([]int64, len(steps)),
+		remaining: make([]int64, len(steps)),
+		steps:     steps,
+	}
+
+	for i, step := range steps {
+		if step.Kind == core.Limit || step.Kind == core.Offset {
+			runner.remaining[i] = step.Limit
+		}
+	}
+
+	return runner
+}
+
 func referenceRows(missingCharlieName bool) []core.Item {
 	items := []core.Item{
 		{
@@ -722,18 +1089,7 @@ func referenceStageName(kind core.StepKind) string {
 
 func runReference(plan *core.Plan, items []core.Item) referenceResult {
 	steps := plan.Steps()
-	runner := referenceRunner{
-		items:     items,
-		ordinals:  make([]int64, len(steps)),
-		remaining: make([]int64, len(steps)),
-		steps:     steps,
-	}
-
-	for i, step := range steps {
-		if step.Kind == core.Limit || step.Kind == core.Offset {
-			runner.remaining[i] = step.Limit
-		}
-	}
+	runner := newReferenceRunner(steps, items)
 
 	var result referenceResult
 	for {
@@ -756,5 +1112,84 @@ func runReference(plan *core.Plan, items []core.Item) referenceResult {
 			return result
 		}
 		result.items = append(result.items, item)
+	}
+}
+
+func runReferenceExtrema(
+	steps []core.Step,
+	items []core.Item,
+	minimum bool,
+	returnRecord bool) referenceExtremaResult {
+	runner := newReferenceRunner(steps, items)
+
+	var result referenceExtremaResult
+	var bestKey referenceOrderedKey
+	var bestValue any
+	var bestItem core.Item
+	var found bool
+	var record int64
+
+	for {
+		item, ok, err := runner.next(len(steps) - 1)
+		if err != nil {
+			var failure *referenceFailure
+			if !errors.As(err, &failure) {
+				failure = &referenceFailure{cause: err, category: "model"}
+			}
+			result.failure = failure
+			return result
+		}
+
+		if !ok {
+			if found {
+				result.value = bestValue
+				if returnRecord {
+					result.value = bestItem
+				}
+			}
+			return result
+		}
+
+		record++
+		value, exists := item["score"]
+		if !exists {
+			result.record = record
+			result.missingKey = true
+			return result
+		}
+
+		key, valid := makeReferenceOrderedKey(value)
+		if !valid {
+			result.record = record
+			result.invalidKey = true
+			return result
+		}
+
+		if !found {
+			bestKey = key
+			bestValue = value
+			bestItem = item
+			found = true
+			continue
+		}
+
+		if (key.number == nil) != (bestKey.number == nil) {
+			result.record = record
+			result.invalidKey = true
+			return result
+		}
+
+		var order int
+		if key.number != nil {
+			order = key.number.Cmp(bestKey.number)
+		} else {
+			order = strings.Compare(key.text, bestKey.text)
+		}
+
+		if (minimum && order < 0) || (!minimum && order > 0) {
+			bestKey = key
+			bestValue = value
+			bestItem = item
+		}
 	}
 }

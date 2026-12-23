@@ -5,6 +5,95 @@ import (
 	"testing"
 )
 
+func TestCompareOrdered(t *testing.T) {
+	tests := []struct {
+		name    string
+		left    any
+		right   any
+		want    int
+		wantErr bool
+	}{
+		{
+			name:  "strings",
+			left:  "Ada",
+			right: "Bob",
+			want:  -1,
+		},
+		{
+			name:  "equal strings",
+			left:  "Ada",
+			right: "Ada",
+		},
+		{
+			name:  "equal mixed numbers",
+			left:  int64(2),
+			right: float64(2),
+		},
+		{
+			name:  "large integer first",
+			left:  int64(9007199254740993),
+			right: float64(9007199254740992),
+			want:  1,
+		},
+		{
+			name:  "large integer second",
+			left:  float64(9007199254740992),
+			right: int64(9007199254740993),
+			want:  -1,
+		},
+		{
+			name:    "string and number",
+			left:    "2",
+			right:   int64(2),
+			wantErr: true,
+		},
+		{
+			name:    "number and string",
+			left:    int64(2),
+			right:   "2",
+			wantErr: true,
+		},
+		{
+			name:    "null",
+			left:    nil,
+			right:   nil,
+			wantErr: true,
+		},
+		{
+			name:    "boolean",
+			left:    true,
+			right:   true,
+			wantErr: true,
+		},
+		{
+			name:    "NaN",
+			left:    math.NaN(),
+			right:   float64(1),
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := CompareOrdered(tt.left, tt.right)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected an error")
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got != tt.want {
+				t.Fatalf("got %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestNegate(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -72,6 +161,79 @@ func TestNegate(t *testing.T) {
 
 			if got != tc.want {
 				t.Errorf("got %v (%T), want %v (%T)", got, got, tc.want, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateOrdered(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   any
+		wantErr bool
+	}{
+		{
+			name:  "integer",
+			value: int64(2),
+		},
+		{
+			name:  "float",
+			value: float64(2),
+		},
+		{
+			name:  "string",
+			value: "Ada",
+		},
+		{
+			name:    "null",
+			wantErr: true,
+		},
+		{
+			name:    "boolean",
+			value:   true,
+			wantErr: true,
+		},
+		{
+			name:    "array",
+			value:   []any{},
+			wantErr: true,
+		},
+		{
+			name:    "object",
+			value:   map[string]any{},
+			wantErr: true,
+		},
+		{
+			name:    "NaN",
+			value:   math.NaN(),
+			wantErr: true,
+		},
+		{
+			name:    "infinity",
+			value:   math.Inf(1),
+			wantErr: true,
+		},
+		{
+			name:    "invalid UTF-8",
+			value:   string([]byte{0xff}),
+			wantErr: true,
+		},
+		{
+			name:    "unsupported integer type",
+			value:   int(2),
+			wantErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateOrdered(tt.value)
+			if tt.wantErr && err == nil {
+				t.Fatal("expected an error")
+			}
+
+			if !tt.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
 			}
 		})
 	}
