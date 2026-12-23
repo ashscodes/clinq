@@ -83,7 +83,7 @@ The CLI compiles the query before reading input. A full scan checks for trailing
 | `1` | Input, evaluation or output failure, or cancellation handled by the CLI |
 | `2` | Invalid arguments or query |
 
-On Unix, the CLI can interrupt blocked pipe reads and writes when it receives SIGINT or SIGTERM. On Windows, a blocked read or write may need the other end of the pipe to send data, drain output or close before the command can exit.
+On Unix, the CLI can interrupt blocked pipe reads and writes when it receives SIGINT or SIGTERM. On Windows, the CLI duplicates redirected pipe handles and closes its duplicates on cancellation, allowing blocked reads and writes to be interrupted without closing inherited handles. Ordinary files and consoles remain borrowed.
 
 ## Go API
 
@@ -182,6 +182,8 @@ Field names are case-sensitive. A field containing `null` is distinct from a mis
 | `lower` converts text to lowercase | `lower("ÉCOLE")` | `"école"` |
 
 **Numeric precision.** Integer arithmetic checks for `int64` overflow. Decimal and exponent literals use `float64`, so decimal calculations can round. Division always returns a float. Arithmetic that requires converting an integer to a float fails if the conversion would lose precision. Comparisons preserve the integer's exact value.
+
+JSON and JSONL output preserve the distinction between canonical `int64` and finite `float64` values, including in nested objects and arrays. An integral-looking float is emitted with a decimal point or exponent so that reading the output again keeps it a float; its original JSON spelling is not preserved.
 
 ## Performance
 

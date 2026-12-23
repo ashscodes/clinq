@@ -6,6 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math"
+	"strconv"
+	"strings"
 
 	"github.com/ashscodes/clinq/internal/core"
 )
@@ -16,6 +20,8 @@ const (
 	JSON OutputFormat = iota
 	JSONL
 )
+
+const maxJSONOutputDepth = 10000
 
 type output struct {
 	format    OutputFormat
@@ -113,7 +119,26 @@ func (o *output) WriteItem(ctx context.Context, item core.Item) error {
 		return err
 	}
 
-	data, err := stdjson.Marshal(item)
+	depth := 0
+	if o.format == JSON {
+		depth = 1
+	}
+
+	containsFloat, err := containsJSONFloat(item, depth)
+	if err != nil {
+		return fmt.Errorf("marshal JSON record: %w", err)
+	}
+
+	var data []byte
+	if containsFloat {
+		prepared, _, prepareErr := prepareJSONOutputItem(item)
+		if prepareErr != nil {
+			return fmt.Errorf("marshal JSON record: %w", prepareErr)
+		}
+		data, err = stdjson.Marshal(prepared)
+	} else {
+		data, err = stdjson.Marshal(item)
+	}
 	if err != nil {
 		return fmt.Errorf("marshal JSON record: %w", err)
 	}
@@ -159,6 +184,154 @@ func NewOutput(writer io.Writer, format OutputFormat) core.Output {
 	return &output{
 		format: format,
 		writer: writer,
+	}
+}
+
+func containsJSONFloat(value any, depth int) (bool, error) {
+	if depth > maxJSONOutputDepth {
+		return false, errors.New("JSON value exceeds maximum nesting depth")
+	}
+
+	switch value := value.(type) {
+	case float64:
+		return true, nil
+
+	case core.Item:
+		if value == nil {
+			return false, nil
+		}
+		return containsJSONFloatMap(map[string]any(value), depth)
+
+	case map[string]any:
+		return containsJSONFloatMap(value, depth)
+
+	case []any:
+		if value == nil {
+			return false, nil
+		}
+
+		depth++
+
+		if depth > maxJSONOutputDepth {
+			return false, errors.New("JSON value exceeds maximum nesting depth")
+		}
+
+		found := false
+		for _, child := range value {
+			containsFloat, err := containsJSONFloat(child, depth)
+			if err != nil {
+				return false, err
+			}
+			found = found || containsFloat
+		}
+		return found, nil
+
+	default:
+		return false, nil
+	}
+}
+
+func containsJSONFloatMap(value map[string]any, depth int) (bool, error) {
+	if value == nil {
+		return false, nil
+	}
+
+	depth++
+
+	if depth > maxJSONOutputDepth {
+		return false, errors.New("JSON value exceeds maximum nesting depth")
+	}
+
+	found := false
+	for _, child := range value {
+		containsFloat, err := containsJSONFloat(child, depth)
+		if err != nil {
+			return false, err
+		}
+		found = found || containsFloat
+	}
+	return found, nil
+}
+
+func prepareJSONOutputItem(item core.Item) (core.Item, bool, error) {
+	prepared, changed, err := prepareJSONOutputMap(map[string]any(item))
+	if err != nil || !changed {
+		return item, false, err
+	}
+	return core.Item(prepared), true, nil
+}
+
+func prepareJSONOutputMap(value map[string]any) (map[string]any, bool, error) {
+	var prepared map[string]any
+	for key, child := range value {
+		converted, changed, err := prepareJSONOutputValue(child)
+		if err != nil {
+			return nil, false, err
+		}
+
+		if changed && prepared == nil {
+			prepared = make(map[string]any, len(value))
+			maps.Copy(prepared, value)
+		}
+
+		if prepared != nil {
+			prepared[key] = converted
+		}
+	}
+
+	if prepared == nil {
+		return value, false, nil
+	}
+	return prepared, true, nil
+}
+
+func prepareJSONOutputValue(value any) (any, bool, error) {
+	switch value := value.(type) {
+	case float64:
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return value, false, nil
+		}
+
+		number := strconv.FormatFloat(value, 'g', -1, 64)
+		if !strings.ContainsAny(number, ".eE") {
+			number += ".0"
+		}
+		return stdjson.Number(number), true, nil
+
+	case core.Item:
+		prepared, changed, err := prepareJSONOutputMap(map[string]any(value))
+		if err != nil || !changed {
+			return value, false, err
+		}
+		return core.Item(prepared), true, nil
+
+	case map[string]any:
+		return prepareJSONOutputMap(value)
+
+	case []any:
+		var prepared []any
+		for i, child := range value {
+			converted, changed, err := prepareJSONOutputValue(child)
+			if err != nil {
+				return nil, false, err
+			}
+
+			if changed && prepared == nil {
+				prepared = append([]any(nil), value...)
+			}
+
+			if prepared != nil {
+				prepared[i] = converted
+			}
+		}
+
+		if prepared == nil {
+			return value, false, nil
+		}
+		return prepared, true, nil
+
+	default:
+		return value, false, nil
 	}
 }
 

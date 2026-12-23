@@ -3,6 +3,7 @@ package json
 import (
 	"bytes"
 	"context"
+	stdjson "encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -138,6 +139,101 @@ func BenchmarkSourceNestedNormalization(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+func FuzzJSONReaderChunks(f *testing.F) {
+	f.Add("short", uint16(1), uint8(0), uint8(0))
+	f.Add(strings.Repeat("y", 4096), uint16(4095), uint8(1), uint8(1))
+	f.Add(strings.Repeat("x", 4096), uint16(8192), uint8(2), uint8(0))
+
+	f.Fuzz(func(t *testing.T, value string, chunkSizeInput uint16, failureKind, formatKind uint8) {
+		if len(value) > 4096 {
+			t.Skip()
+		}
+
+		encodedValue, err := stdjson.Marshal(value)
+		if err != nil {
+			t.Fatalf("encoding fuzz string: %v", err)
+		}
+
+		var wantValue string
+		err = stdjson.Unmarshal(encodedValue, &wantValue)
+		if err != nil {
+			t.Fatalf("decoding encoded fuzz string: %v", err)
+		}
+
+		data := append([]byte(`[{"before":1},{"value":`), encodedValue...)
+		data = append(data, '}', ']')
+
+		chunkSize := int(chunkSizeInput)
+		if chunkSize == 0 {
+			chunkSize = 1
+		}
+
+		if chunkSize > 8192 {
+			chunkSize = 8192
+		}
+
+		format := Auto
+		if formatKind%2 != 0 {
+			format = Array
+		}
+
+		readerErr := errors.New("injected reader failure")
+		var finalErr error
+
+		switch failureKind % 3 {
+		case 0:
+			finalErr = io.EOF
+
+		case 1:
+			finalErr = readerErr
+
+		case 2:
+			finalErr = errors.Join(io.EOF, readerErr)
+		}
+
+		want := []core.Item{
+			{"before": int64(1)},
+			{"value": wantValue},
+		}
+
+		var deliveryResults [2][]core.Item
+
+		for i, finalErrorWithData := range []bool{false, true} {
+			reader := &chunkedErrorReader{
+				data:               data,
+				chunkSize:          chunkSize,
+				err:                finalErr,
+				finalErrorWithData: finalErrorWithData,
+			}
+
+			var got []core.Item
+			err := NewSource(reader, format).Read(t.Context(), func(item core.Item) error {
+				got = append(got, item)
+				return nil
+			})
+
+			if failureKind%3 == 0 {
+				if err != nil {
+					t.Fatalf("bare EOF returned error %v", err)
+				}
+			} else if !errors.Is(err, readerErr) {
+				t.Fatalf("got error %v, want reader failure %v", err, readerErr)
+			}
+
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("got records %#v, want %#v", got, want)
+			}
+			deliveryResults[i] = got
+		}
+
+		if !reflect.DeepEqual(deliveryResults[0], deliveryResults[1]) {
+			t.Fatalf("final-byte and separate-read errors differed: %#v vs %#v",
+				deliveryResults[0],
+				deliveryResults[1])
+		}
+	})
 }
 
 func FuzzJSONSource(f *testing.F) {

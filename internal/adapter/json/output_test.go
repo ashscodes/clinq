@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"strings"
 	"testing"
 
@@ -45,6 +47,142 @@ func (shortWriter) Write(data []byte) (int, error) {
 		return 0, nil
 	}
 	return len(data) - 1, nil
+}
+
+func BenchmarkOutputWriteItem(b *testing.B) {
+	items := []struct {
+		name string
+		item core.Item
+	}{
+		{
+			name: "integer-only-nested",
+			item: core.Item{
+				"id": int64(1<<53 + 1),
+				"profile": map[string]any{
+					"scores": []any{
+						int64(1),
+						map[string]any{"recent": []any{int64(2), int64(3)}},
+					},
+				},
+			},
+		},
+		{
+			name: "float-heavy-nested",
+			item: core.Item{
+				"id": float64(1 << 53),
+				"profile": map[string]any{
+					"scores": []any{
+						float64(1),
+						map[string]any{"recent": []any{float64(2.5), float64(3)}},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tt := range items {
+		b.Run(tt.name, func(b *testing.B) {
+			output := NewOutput(io.Discard, JSONL)
+			ctx := context.Background()
+
+			err := output.Begin(ctx, core.Records)
+			if err != nil {
+				b.Fatal(err)
+			}
+
+			b.ReportAllocs()
+			b.ResetTimer()
+
+			for b.Loop() {
+				err := output.WriteItem(ctx, tt.item)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+
+			b.StopTimer()
+			err = output.End(ctx)
+			if err != nil {
+				b.Fatal(err)
+			}
+		})
+	}
+}
+
+func FuzzJSONNumericRoundTrip(f *testing.F) {
+	f.Add(int64(0), math.Float64bits(1e20))
+	f.Add(int64(9007199254740993), math.Float64bits(1000000000000000128.0))
+	f.Add(int64(-1<<63), math.Float64bits(math.Copysign(0, -1)))
+	f.Add(int64(1<<63-1), math.Float64bits(math.SmallestNonzeroFloat64))
+	f.Add(int64(0), math.Float64bits(math.MaxFloat64))
+
+	f.Fuzz(func(t *testing.T, integer int64, floatBits uint64) {
+		floatValue := math.Float64frombits(floatBits)
+		if math.IsNaN(floatValue) || math.IsInf(floatValue, 0) {
+			t.Skip()
+		}
+
+		record := fuzzNumberOutputRecord(integer, floatValue)
+		want := fuzzNumberOutputRecord(integer, floatValue)
+		tests := []struct {
+			name   string
+			output OutputFormat
+			input  InputFormat
+		}{
+			{
+				name:   "JSON",
+				output: JSON,
+				input:  Array,
+			},
+			{
+				name:   "JSONL",
+				output: JSONL,
+				input:  Lines,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				var buffer bytes.Buffer
+				output := NewOutput(&buffer, tt.output)
+				ctx := t.Context()
+
+				err := output.Begin(ctx, core.Records)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				err = output.WriteItem(ctx, record)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				err = output.End(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var got []core.Item
+				err = NewSource(strings.NewReader(buffer.String()), tt.input).Read(
+					ctx,
+					func(item core.Item) error {
+						got = append(got, item)
+						return nil
+					})
+
+				if err != nil {
+					t.Fatalf("reading output back: %v; output: %q", err, buffer.String())
+				}
+
+				if len(got) != 1 {
+					t.Fatalf("got %d output records, want one", len(got))
+				}
+
+				assertOutputJSONValueEqual(t, "output record", got[0], want)
+				assertOutputJSONValueEqual(t, "original record", record, want)
+			})
+		}
+	})
 }
 
 func TestOutputChecksCancellationAfterSeparator(t *testing.T) {
@@ -181,6 +319,136 @@ func TestOutputMarshalFailureDoesNotWriteSeparator(t *testing.T) {
 	}
 }
 
+func TestOutputNestingDepthRoundTrips(t *testing.T) {
+	for _, format := range []OutputFormat{JSON, JSONL} {
+		wrapperDepth := 0
+		inputFormat := Lines
+		if format == JSON {
+			wrapperDepth = 1
+			inputFormat = Array
+		}
+
+		for _, tt := range []struct {
+			name       string
+			arrayDepth int
+			leaf       any
+		}{
+			{
+				name:       "scalar leaf",
+				arrayDepth: maxJSONOutputDepth - wrapperDepth - 1,
+				leaf:       float64(1),
+			},
+			{
+				name:       "empty container leaf",
+				arrayDepth: maxJSONOutputDepth - wrapperDepth - 2,
+				leaf:       []any{},
+			},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", outputFormatName(format), tt.name), func(t *testing.T) {
+				record := nestedArrayOutputRecord(tt.arrayDepth, tt.leaf)
+
+				var buffer bytes.Buffer
+				output := NewOutput(&buffer, format)
+				ctx := t.Context()
+
+				err := output.Begin(ctx, core.Records)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				err = output.WriteItem(ctx, record)
+				if err != nil {
+					t.Fatalf("writing maximum-depth record: %v", err)
+				}
+
+				err = output.End(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				var got []core.Item
+				err = NewSource(strings.NewReader(buffer.String()), inputFormat).Read(
+					ctx,
+					func(item core.Item) error {
+						got = append(got, item)
+						return nil
+					})
+
+				if err != nil {
+					t.Fatalf("reading maximum-depth output: %v", err)
+				}
+
+				if len(got) != 1 {
+					t.Fatalf("got %d records, want one", len(got))
+				}
+				assertNestedArrayOutputLeaf(t, got[0], tt.arrayDepth, tt.leaf)
+			})
+		}
+	}
+}
+
+func TestOutputPreservesNestedFloatKinds(t *testing.T) {
+	record := canonicalNumberOutputRecord()
+	want := canonicalNumberOutputRecord()
+
+	tests := []struct {
+		name   string
+		output OutputFormat
+		input  InputFormat
+	}{
+		{
+			name:   "JSON",
+			output: JSON,
+			input:  Array,
+		},
+		{
+			name:   "JSONL",
+			output: JSONL,
+			input:  Lines,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buffer bytes.Buffer
+			output := NewOutput(&buffer, tt.output)
+			ctx := t.Context()
+
+			err := output.Begin(ctx, core.Records)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = output.WriteItem(ctx, record)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = output.End(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var got []core.Item
+			err = NewSource(strings.NewReader(buffer.String()), tt.input).Read(ctx, func(item core.Item) error {
+				got = append(got, item)
+				return nil
+			})
+
+			if err != nil {
+				t.Fatalf("reading output back: %v; output: %q", err, buffer.String())
+			}
+
+			if len(got) != 1 {
+				t.Fatalf("got %d output records, want one", len(got))
+			}
+
+			assertOutputJSONValueEqual(t, "output record", got[0], want)
+			assertOutputJSONValueEqual(t, "original record", record, want)
+		})
+	}
+}
+
 func TestOutputPropagatesWriterErrors(t *testing.T) {
 	wantErr := errors.New("injected write failure")
 
@@ -265,6 +533,131 @@ func TestOutputPropagatesWriterErrors(t *testing.T) {
 	}
 }
 
+func TestOutputRejectsCyclicContainersBeforeWriting(t *testing.T) {
+	cyclic := map[string]any{}
+	cyclic["self"] = cyclic
+
+	var buffer bytes.Buffer
+	output := NewOutput(&buffer, JSON)
+	ctx := t.Context()
+
+	err := output.Begin(ctx, core.Records)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	before := buffer.String()
+	err = output.WriteItem(ctx, core.Item{"nested": cyclic})
+	if err == nil {
+		t.Fatal("expected cyclic record error")
+	}
+
+	got := buffer.String()
+	if got != before {
+		t.Fatalf("output changed after cyclic record error: got %q, want %q", got, before)
+	}
+}
+
+func TestOutputRejectsNestingBeyondRoundTripDepthBeforeSeparator(t *testing.T) {
+	for _, format := range []OutputFormat{JSON, JSONL} {
+		wrapperDepth := 0
+		if format == JSON {
+			wrapperDepth = 1
+		}
+
+		for _, tt := range []struct {
+			name          string
+			maxArrayDepth int
+			leaf          any
+		}{
+			{
+				name:          "scalar leaf",
+				maxArrayDepth: maxJSONOutputDepth - wrapperDepth - 1,
+				leaf:          float64(1),
+			},
+			{
+				name:          "empty container leaf",
+				maxArrayDepth: maxJSONOutputDepth - wrapperDepth - 2,
+				leaf:          []any{},
+			},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", outputFormatName(format), tt.name), func(t *testing.T) {
+				var buffer bytes.Buffer
+				output := NewOutput(&buffer, format)
+				ctx := t.Context()
+
+				err := output.Begin(ctx, core.Records)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				err = output.WriteItem(ctx, core.Item{"first": true})
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				before := buffer.String()
+				tooDeep := nestedArrayOutputRecord(tt.maxArrayDepth+1, tt.leaf)
+				err = output.WriteItem(ctx, tooDeep)
+				if err == nil || !strings.Contains(err.Error(), "maximum nesting depth") {
+					t.Fatalf("got error %v, want maximum nesting depth error", err)
+				}
+
+				got := buffer.String()
+				if got != before {
+					t.Fatalf("output changed after depth error: got %q, want %q", got, before)
+				}
+			})
+		}
+	}
+}
+
+func TestOutputRejectsNonFiniteFloatsBeforeSeparator(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		value float64
+	}{
+		{
+			name:  "NaN",
+			value: math.NaN()},
+		{
+			name:  "positive infinity",
+			value: math.Inf(1),
+		},
+		{
+			name:  "negative infinity",
+			value: math.Inf(-1),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var buffer bytes.Buffer
+			output := NewOutput(&buffer, JSON)
+			ctx := t.Context()
+
+			err := output.Begin(ctx, core.Records)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = output.WriteItem(ctx, core.Item{"name": "A"})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			before := buffer.String()
+			err = output.WriteItem(ctx, core.Item{"invalid": tt.value})
+			if err == nil {
+				t.Fatal("expected non-finite float output error")
+			}
+
+			got := buffer.String()
+			if got != before {
+				t.Fatalf("output changed after marshal error: got %q, want %q", got, before)
+			}
+		})
+	}
+}
+
 func TestOutputReturnsShortWrite(t *testing.T) {
 	out := NewOutput(shortWriter{}, JSON)
 
@@ -293,10 +686,203 @@ func TestOutputWriteValueIsUnsupported(t *testing.T) {
 	}
 }
 
+func assertNestedArrayOutputLeaf(
+	t *testing.T,
+	record core.Item,
+	arrayDepth int,
+	want any) {
+	t.Helper()
+
+	value, ok := record["value"]
+	if !ok {
+		t.Fatal("round-tripped record is missing value")
+	}
+
+	for i := range arrayDepth {
+		values, ok := value.([]any)
+		if !ok || len(values) != 1 {
+			t.Fatalf("nested value at depth %d is %#v, want one-element array", i, value)
+		}
+		value = values[0]
+	}
+
+	switch want := want.(type) {
+	case float64:
+		got, ok := value.(float64)
+		if !ok {
+			t.Fatalf("leaf has type %T, want float64", value)
+		}
+		if math.Float64bits(got) != math.Float64bits(want) {
+			t.Fatalf("leaf is %v, want %v", got, want)
+		}
+
+	case []any:
+		got, ok := value.([]any)
+		if !ok || len(got) != len(want) {
+			t.Fatalf("leaf is %#v, want empty array", value)
+		}
+
+	default:
+		t.Fatalf("unsupported test leaf type %T", want)
+	}
+}
+
+func assertOutputJSONMapEqual(
+	t *testing.T,
+	path string,
+	got, want map[string]any) {
+	t.Helper()
+
+	if len(got) != len(want) {
+		t.Fatalf("%s has %d fields, want %d", path, len(got), len(want))
+	}
+
+	for key, wantValue := range want {
+		gotValue, ok := got[key]
+		if !ok {
+			t.Fatalf("%s is missing field %q", path, key)
+		}
+		assertOutputJSONValueEqual(t, path+"."+key, gotValue, wantValue)
+	}
+}
+
+func assertOutputJSONValueEqual(t *testing.T, path string, got, want any) {
+	t.Helper()
+
+	switch want := want.(type) {
+	case core.Item:
+		gotMap, ok := outputJSONTestMap(got)
+		if !ok {
+			t.Fatalf("%s has type %T, want a record map", path, got)
+		}
+		assertOutputJSONMapEqual(t, path, gotMap, map[string]any(want))
+
+	case map[string]any:
+		gotMap, ok := outputJSONTestMap(got)
+		if !ok {
+			t.Fatalf("%s has type %T, want map[string]any", path, got)
+		}
+		assertOutputJSONMapEqual(t, path, gotMap, want)
+
+	case []any:
+		gotSlice, ok := got.([]any)
+		if !ok || len(gotSlice) != len(want) {
+			t.Fatalf("%s has value %#v, want a slice of length %d", path, got, len(want))
+		}
+
+		for i, wantValue := range want {
+			assertOutputJSONValueEqual(t, fmt.Sprintf("%s[%d]", path, i), gotSlice[i], wantValue)
+		}
+
+	case float64:
+		gotFloat, ok := got.(float64)
+		if !ok {
+			t.Fatalf("%s has type %T, want float64", path, got)
+		}
+
+		if math.Float64bits(gotFloat) != math.Float64bits(want) {
+			t.Fatalf("%s is %v (%#x), want %v (%#x)",
+				path, gotFloat, math.Float64bits(gotFloat), want, math.Float64bits(want))
+		}
+
+	case int64:
+		gotInt, ok := got.(int64)
+		if !ok || gotInt != want {
+			t.Fatalf("%s is %#v, want int64(%d)", path, got, want)
+		}
+
+	case string:
+		gotString, ok := got.(string)
+		if !ok || gotString != want {
+			t.Fatalf("%s is %#v, want %q", path, got, want)
+		}
+
+	default:
+		if got != want {
+			t.Fatalf("%s is %#v, want %#v", path, got, want)
+		}
+	}
+}
+
 func beginAndWriteOne(out core.Output, ctx context.Context) error {
 	err := out.Begin(ctx, core.Records)
 	if err != nil {
 		return err
 	}
 	return out.WriteItem(ctx, core.Item{"name": "A"})
+}
+
+func canonicalNumberOutputRecord() core.Item {
+	return core.Item{
+		"integers": []any{
+			int64(-1 << 63),
+			int64(1<<63 - 1),
+			int64(9007199254740993),
+		},
+		"nested": map[string]any{
+			"numbers": []any{
+				float64(1e20),
+				map[string]any{
+					"integral": float64(1000000000000000128.0),
+				},
+				float64(2),
+				float64(1.25),
+				math.Copysign(0, -1),
+				math.SmallestNonzeroFloat64,
+				math.MaxFloat64,
+			},
+			"text": "1000000000000000128.0",
+		},
+	}
+}
+
+func fuzzNumberOutputRecord(integer int64, floatValue float64) core.Item {
+	return core.Item{
+		"integer": integer,
+		"float":   floatValue,
+		"nested": map[string]any{
+			"integer": integer,
+			"values": []any{
+				floatValue,
+				map[string]any{
+					"integer": integer,
+					"float":   floatValue,
+				},
+			},
+		},
+	}
+}
+
+func nestedArrayOutputRecord(arrayDepth int, leaf any) core.Item {
+	value := leaf
+	for range arrayDepth {
+		value = []any{value}
+	}
+	return core.Item{"value": value}
+}
+
+func outputFormatName(format OutputFormat) string {
+	switch format {
+	case JSON:
+		return "JSON"
+
+	case JSONL:
+		return "JSONL"
+
+	default:
+		return "unknown"
+	}
+}
+
+func outputJSONTestMap(value any) (map[string]any, bool) {
+	switch value := value.(type) {
+	case core.Item:
+		return map[string]any(value), true
+
+	case map[string]any:
+		return value, true
+
+	default:
+		return nil, false
+	}
 }

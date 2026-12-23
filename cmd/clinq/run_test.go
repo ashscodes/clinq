@@ -5,14 +5,20 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ashscodes/clinq/internal/core"
+
+	jsonadapter "github.com/ashscodes/clinq/internal/adapter/json"
 )
 
 type cancelOnReadCloser struct {
@@ -847,6 +853,108 @@ func TestRunSuccessfulOutputFormats(t *testing.T) {
 	}
 }
 
+func TestCLINestedNumberRoundTrip(t *testing.T) {
+	executable := buildCLI(t)
+	tests := []struct {
+		name        string
+		input       string
+		query       string
+		wantNumber  string
+		directCheck bool
+	}{
+		{
+			name:       "large exponent",
+			input:      "{\"a\":1e20}\n",
+			query:      "where(true)",
+			wantNumber: "1e20",
+		},
+		{
+			name:        "integral-looking float",
+			input:       "{\"a\":1000000000000000128.0}\n",
+			query:       "where(a == 1000000000000000128.0)",
+			wantNumber:  "1000000000000000128.0",
+			directCheck: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			firstCode, secondCode, stdout, firstStderr, secondStderr :=
+				runCLINestedNumberPipeline(t, executable, tt.input, tt.query)
+
+			if firstCode != 0 {
+				t.Fatalf("first CLI exited %d; stderr: %s", firstCode, firstStderr)
+			}
+
+			if secondCode != 0 {
+				t.Fatalf("second CLI exited %d; stderr: %s", secondCode, secondStderr)
+			}
+
+			if firstStderr != "" || secondStderr != "" {
+				t.Fatalf("got first stderr %q and second stderr %q, want both empty",
+					firstStderr, secondStderr)
+			}
+
+			assertJSONLFloatField(t, stdout, tt.wantNumber)
+
+			if tt.directCheck {
+				code, directOutput, stderr := runCLIExecutable(
+					t,
+					executable,
+					[]string{"--output", "jsonl", tt.query},
+					tt.input)
+
+				if code != 0 {
+					t.Fatalf("direct predicate exited %d; stderr: %s", code, stderr)
+				}
+
+				assertJSONLFloatField(t, directOutput, tt.wantNumber)
+				if stderr != "" {
+					t.Fatalf("got direct predicate stderr %q, want empty", stderr)
+				}
+			}
+		})
+	}
+}
+
+func assertJSONLFloatField(t *testing.T, data, want string) {
+	t.Helper()
+
+	src := jsonadapter.NewSource(strings.NewReader(data), jsonadapter.Lines)
+
+	var items []core.Item
+	err := src.Read(t.Context(), func(item core.Item) error {
+		items = append(items, item)
+		return nil
+	})
+
+	if err != nil {
+		t.Fatalf("reading CLI output: %v", err)
+	}
+
+	if len(items) != 1 {
+		t.Fatalf("got %d output records, want one; output %q", len(items), data)
+	}
+
+	got, ok := items[0]["a"].(float64)
+	if !ok {
+		t.Fatalf("got output number with type %T, want float64", items[0]["a"])
+	}
+
+	wantFloat, err := strconv.ParseFloat(want, 64)
+	if err != nil {
+		t.Fatalf("parsing expected float %q: %v", want, err)
+	}
+
+	if math.Float64bits(got) != math.Float64bits(wantFloat) {
+		t.Fatalf("got float %v (%#x), want %v (%#x)",
+			got,
+			math.Float64bits(got),
+			wantFloat,
+			math.Float64bits(wantFloat))
+	}
+}
+
 func buildCLI(t *testing.T) string {
 	t.Helper()
 
@@ -868,6 +976,20 @@ func buildCLI(t *testing.T) string {
 		t.Fatalf("building CLI: %v\n%s", err, stderr.String())
 	}
 	return executable
+}
+
+func commandExitCode(t *testing.T, err error) int {
+	t.Helper()
+
+	if err == nil {
+		return 0
+	}
+
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		t.Fatalf("running CLI: %v", err)
+	}
+	return exitErr.ExitCode()
 }
 
 func runCLIExecutable(
@@ -902,6 +1024,82 @@ func runCLIExecutable(
 		code = exitErr.ExitCode()
 	}
 	return code, stdout.String(), stderr.String()
+}
+
+func runCLINestedNumberPipeline(
+	t *testing.T,
+	executable string,
+	input string,
+	secondQuery string) (int, int, string, string, string) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("creating CLI pipeline: %v", err)
+	}
+
+	first := exec.CommandContext(
+		ctx,
+		executable,
+		"--output",
+		"jsonl",
+		"where(true)")
+
+	first.Stdin = strings.NewReader(input)
+	first.Stdout = writer
+
+	var firstStderr bytes.Buffer
+	first.Stderr = &firstStderr
+
+	second := exec.CommandContext(
+		ctx,
+		executable,
+		"--output",
+		"jsonl",
+		secondQuery)
+
+	second.Stdin = reader
+
+	var secondStdout bytes.Buffer
+	var secondStderr bytes.Buffer
+
+	second.Stdout = &secondStdout
+	second.Stderr = &secondStderr
+
+	err = second.Start()
+	if err != nil {
+		_ = reader.Close()
+		_ = writer.Close()
+		t.Fatalf("starting second CLI: %v", err)
+	}
+
+	err = first.Start()
+	if err != nil {
+		_ = reader.Close()
+		_ = writer.Close()
+		_ = second.Process.Kill()
+		_ = second.Wait()
+		t.Fatalf("starting first CLI: %v", err)
+	}
+
+	_ = reader.Close()
+	_ = writer.Close()
+
+	firstErr := first.Wait()
+	secondErr := second.Wait()
+	if ctx.Err() != nil {
+		t.Fatalf("CLI pipeline timed out: %v (first process: %v, second process: %v)",
+			ctx.Err(), first.ProcessState, second.ProcessState)
+	}
+
+	return commandExitCode(t, firstErr),
+		commandExitCode(t, secondErr),
+		secondStdout.String(),
+		firstStderr.String(),
+		secondStderr.String()
 }
 
 func runCLIWaitsForAdditionalInput(
