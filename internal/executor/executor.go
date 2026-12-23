@@ -81,6 +81,9 @@ func Run(ctx context.Context, plan *core.Plan, src core.Source, out core.Output)
 
 		case core.Project:
 			current = startProject(runCtx, &workers, current, step, i+1)
+
+		case core.SortAscending, core.SortDescending:
+			current = startOrder(runCtx, &workers, current, step, i+1)
 		}
 	}
 
@@ -276,6 +279,11 @@ func validatePlan(plan *core.Plan) ([]core.Step, error) {
 		case core.Limit:
 			if step.Limit < 0 {
 				return nil, fmt.Errorf("stage %d: negative limit %d", i+1, step.Limit)
+			}
+
+		case core.SortAscending, core.SortDescending:
+			if step.Key == nil {
+				return nil, fmt.Errorf("stage %d: missing ordering key", i+1)
 			}
 
 		default:

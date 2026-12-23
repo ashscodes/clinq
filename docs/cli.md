@@ -86,6 +86,23 @@ For the oldest person, use `max(age)` to get `41` or `select(name, age).maxBy(ag
 
 All four commands write one JSON value followed by a newline in either output format. If nothing matches, they print `null`. If a later record fails to parse or its key is invalid, the CLI reports the error and writes no result.
 
+## Sorting results
+
+Find the two oldest adults in `users.json` and print their names and ages, oldest first.
+
+```sh
+./dist/clinq --output jsonl 'where(age >= 18).orderByDescending(age).take(2).select(name, age)' < users.json
+```
+
+```jsonl
+{"age":41,"name":"Dana"}
+{"age":32,"name":"Alice"}
+```
+
+For the two youngest adults, change `orderByDescending(age)` to `orderBy(age)`. You'll get Charlie followed by Alice.
+
+Both queries read the whole file before printing a record. If you only need the oldest adult, `where(age >= 18).select(name, age).maxBy(age)` returns Dana's record and [uses less memory](performance.md#finding-one-record-or-sorting).
+
 ## Input and output
 
 The CLI skips leading whitespace and looks at the first character. A `[` starts an array of objects. A `{` starts JSON Lines (JSONL), where each non-blank line must contain one complete object. Empty or whitespace-only input produces zero records.
@@ -95,11 +112,11 @@ The CLI skips leading whitespace and looks at the first character. A `[` starts 
 | `--output json` (default) | One JSON array followed by a newline | `[]` followed by a newline |
 | `--output jsonl` | One JSON object per line, including a final newline | No output |
 
-The CLI compiles the query before reading input. When clinq reads a whole JSON array, it checks that only whitespace follows the closing bracket. A query that stops early with `take` or `first()` can leave later records unchecked. For example, if the first record is valid but the second is malformed, `first()` succeeds. On the same input, `last()` reports an error and writes no result.
+The CLI compiles the query before reading input. When clinq reads a whole JSON array, it checks that only whitespace follows the closing bracket. When `take` or `first()` stops the input early, later records can go unchecked. For example, if the first record is valid but the second is malformed, `first()` succeeds. On the same input, `last()` reports an error and writes no result.
 
 ## Errors and exit codes
 
-**Check the exit status before using the result.** The CLI writes records as they arrive. If a later operation fails, earlier writes remain visible and a JSON array may be incomplete. Help and diagnostics go to standard error.
+**Check the exit status before using the result.** If a later operation fails, earlier writes remain visible and a JSON array may be incomplete. Even if sorting fails before it returns a record, the CLI may already have written the opening `[`. Help and diagnostics go to standard error.
 
 | Exit code | Meaning |
 | --- | --- |

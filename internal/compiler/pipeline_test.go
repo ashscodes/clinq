@@ -33,6 +33,10 @@ func FuzzCompilePipeline(f *testing.F) {
 		"skip(1).maxBy(score)",
 		"min()",
 		"max(score).first()",
+		"orderBy(score)",
+		"orderByDescending(score * 2).take(1)",
+		"orderBy(score).min(score)",
+		"orderBy()",
 	}
 
 	for _, seed := range seeds {
@@ -187,6 +191,16 @@ func FuzzCompilePipeline(f *testing.F) {
 				}
 
 				switch stage.Name.Lexeme {
+				case "orderBy", "orderByDescending":
+					wantSortKind := core.SortAscending
+					if stage.Name.Lexeme == "orderByDescending" {
+						wantSortKind = core.SortDescending
+					}
+
+					if len(stage.Args) != 1 || step.Kind != wantSortKind || step.Key == nil {
+						t.Fatalf("invalid ordering step: %+v", step)
+					}
+
 				case "where":
 					if len(stage.Args) != 1 || step.Kind != core.Filter ||
 						step.Predicate == nil {
@@ -973,6 +987,145 @@ func TestCompilePipelineIndependentOfAST(t *testing.T) {
 	}
 }
 
+func TestCompilePipelineOrdering(t *testing.T) {
+	tests := []struct {
+		query     string
+		wantKind  core.StepKind
+		wantKey   any
+		result    core.ResultKind
+		stage     int
+		wantSteps int
+	}{
+		{
+			query:     "orderBy(score)",
+			wantKind:  core.SortAscending,
+			wantKey:   int64(3),
+			result:    core.Records,
+			wantSteps: 1,
+		},
+		{
+			query:     "orderByDescending(score * 2)",
+			wantKind:  core.SortDescending,
+			wantKey:   int64(6),
+			result:    core.Records,
+			wantSteps: 1,
+		},
+		{
+			query:     "where(true).orderBy(score).first()",
+			wantKind:  core.SortAscending,
+			wantKey:   int64(3),
+			result:    core.Value,
+			stage:     1,
+			wantSteps: 2,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			tree := parsePipeline(t, tt.query)
+			plan, err := CompilePipeline(tree)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if plan.ResultKind() != tt.result {
+				t.Fatalf("got result kind %v, want %v", plan.ResultKind(), tt.result)
+			}
+
+			steps := plan.Steps()
+			if len(steps) != tt.wantSteps {
+				t.Fatalf("got %d steps, want %d", len(steps), tt.wantSteps)
+			}
+
+			step := steps[tt.stage]
+			if step.Kind != tt.wantKind || step.Key == nil ||
+				step.Span != tree.Stages[tt.stage].Range {
+				t.Fatalf("unexpected ordering step: %+v", step)
+			}
+
+			got, err := step.Key(core.Item{"score": int64(3)})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got != tt.wantKey {
+				t.Fatalf("got key %v, want %v", got, tt.wantKey)
+			}
+		})
+	}
+}
+
+func TestCompilePipelineOrderingErrors(t *testing.T) {
+	tests := []struct {
+		query     string
+		wantCause string
+		highlight string
+		stage     int
+	}{
+		{
+			query:     "orderBy()",
+			wantCause: "orderBy requires exactly one argument",
+		},
+		{
+			query:     "orderByDescending()",
+			wantCause: "orderByDescending requires exactly one argument",
+		},
+		{
+			query:     "orderBy(score, name)",
+			wantCause: "orderBy requires exactly one argument",
+		},
+		{
+			query:     "orderByDescending(score, name)",
+			wantCause: "orderByDescending requires exactly one argument",
+		},
+		{
+			query:     "take(0).orderBy(unknown(score))",
+			wantCause: "unknown function",
+			highlight: "unknown",
+			stage:     1,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			tree := parsePipeline(t, tt.query)
+			plan, err := CompilePipeline(tree)
+
+			if plan != nil {
+				t.Fatal("expected no plan on error")
+			}
+
+			var compileErr *Error
+			if !errors.As(err, &compileErr) {
+				t.Fatalf("got error %v, want *Error", err)
+			}
+
+			stage := tree.Stages[tt.stage]
+			if compileErr.Stage != stage.Name.Lexeme ||
+				compileErr.StageIndex != tt.stage+1 {
+				t.Fatalf("unexpected error context: %+v", compileErr)
+			}
+
+			if tt.highlight == "" {
+				if compileErr.Span != stage.Name.Span {
+					t.Fatalf("got span %+v, want stage name", compileErr.Span)
+				}
+			} else {
+				start := strings.Index(tt.query, tt.highlight)
+				end := start + len(tt.highlight)
+				if compileErr.Span.Start.Offset != start ||
+					compileErr.Span.End.Offset != end {
+					t.Fatalf("unexpected error span: %+v", compileErr.Span)
+				}
+			}
+
+			if !strings.Contains(compileErr.Cause.Error(), tt.wantCause) {
+				t.Fatalf("got cause %q, want %q", compileErr.Cause, tt.wantCause)
+			}
+		})
+	}
+}
+
 func TestCompilePipelineOversizedTakeDiagnostic(t *testing.T) {
 	digits := strings.Repeat("9", 5000)
 	tokens, err := lexer.Lex("take(" + digits + ")")
@@ -1458,11 +1611,6 @@ func TestCompilePipelineUnsupportedStages(t *testing.T) {
 		{
 			source:    "Where(x)",
 			wantError: "unknown stage",
-			stage:     0,
-		},
-		{
-			source:    "orderBy(age)",
-			wantError: "unsupported stage",
 			stage:     0,
 		},
 	}

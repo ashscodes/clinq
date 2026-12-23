@@ -13,6 +13,10 @@ import (
 // It returns -1 if left is smaller, 0 if the values are equal, and 1 if left is
 // greater.
 func CompareOrdered(left, right any) (int, error) {
+	if isFiniteNumber(left) && isFiniteNumber(right) {
+		return compareFiniteNumbers(left, right), nil
+	}
+
 	err := validateValue(left)
 	if err != nil {
 		return 0, fmt.Errorf("invalid left operand: %w", err)
@@ -32,6 +36,15 @@ func CompareOrdered(left, right any) (int, error) {
 		return strings.Compare(leftText, rightText), nil
 	}
 	return CompareNumbers(left, right)
+}
+
+// CompareValidated compares two keys validated for the same sort. Both must be
+// strings or both must be finite numbers.
+func CompareValidated(left, right any) int {
+	if a, ok := left.(string); ok {
+		return strings.Compare(a, right.(string))
+	}
+	return compareFiniteNumbers(left, right)
 }
 
 // Equal reports whether two scalar values are equal. Integers and
@@ -145,6 +158,27 @@ func ValidateOrdered(value any) error {
 	}
 }
 
+// ValidateOrderKey checks one sort key against the first validated key. Pass
+// nil for first when validating the first record.
+func ValidateOrderKey(key, first any) error {
+	err := ValidateOrdered(key)
+	if err != nil {
+		return err
+	}
+
+	if first == nil {
+		return nil
+	}
+
+	_, keyText := key.(string)
+	_, firstText := first.(string)
+
+	if keyText != firstText {
+		return fmt.Errorf("cannot compare %T with %T", key, first)
+	}
+	return nil
+}
+
 // equalScalars compares two scalar values for equality.
 //
 // Integers and floating-point numbers are compared numerically. Strings are
@@ -185,11 +219,7 @@ func equalScalars(left, right any) (bool, error) {
 	case int64, float64:
 		switch right.(type) {
 		case int64, float64:
-			order, err := CompareNumbers(left, right)
-			if err != nil {
-				return false, err
-			}
-			return order == 0, nil
+			return compareFiniteNumbers(left, right) == 0, nil
 
 		default:
 			return false, nil
@@ -197,5 +227,19 @@ func equalScalars(left, right any) (bool, error) {
 
 	default:
 		return false, fmt.Errorf("unsupported equality operand %T", left)
+	}
+}
+
+// isFiniteNumber reports whether a value is an int64 or a finite float64.
+func isFiniteNumber(value any) bool {
+	switch v := value.(type) {
+	case int64:
+		return true
+
+	case float64:
+		return isFinite(v)
+
+	default:
+		return false
 	}
 }

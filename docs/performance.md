@@ -5,6 +5,7 @@ These measurements cover in-memory execution on an Apple M1 Pro (darwin/arm64). 
 - [Pipeline throughput](#pipeline-throughput) measures a complete run of a compiled query.
 - [Projection width](#projection-width) isolates the cost of selecting more fields.
 - [Streaming memory](#streaming-memory) tracks heap growth and process memory as input grows.
+- [Finding one record or sorting](#finding-one-record-or-sorting) compares `minBy` with `orderBy` followed by `first`.
 - [Expression evaluation](#expression-evaluation) measures one compiled expression against one record.
 - [CLI output cancellation](#cli-output-cancellation) measures the cost of making JSONL writes interruptible.
 - [Reproduce the measurements](#reproduce-the-measurements) gives commands to run from the module root.
@@ -76,16 +77,42 @@ At one million input records, projecting every record allocated about 320 MiB mo
 
 Cumulative allocation includes the generated input maps and memory later reclaimed by the garbage collector. `HeapAlloc` can include unreachable objects awaiting collection, and sampling can miss short peaks. Maximum resident set size (RSS) covers the whole test process. These observations describe the tested workloads and provide no fixed memory guarantee.
 
+## Finding one record or sorting
+
+If you only need the record with the lowest score, use `minBy(score)`. It keeps the best record seen so far. `orderBy(score).first()` gives the same result, including the first record on a tie, but stores and sorts every record. Both need to read the full input. The same choice applies to `maxBy(score)` and `orderByDescending(score).first()`.
+
+### Time and total allocations
+
+[BenchmarkExtremaVersusOrdering](../internal/executor/executor_test.go) uses records prepared before timing starts. Integer scores repeat from 0 to 99. Each run checks that the query returns the first record with score zero. The table shows medians of five runs per case. Allocated bytes include memory that can be reclaimed during the run.
+
+| Records | `minBy` time | `orderBy` + `first` time | `minBy` bytes allocated | `orderBy` + `first` bytes allocated |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 0.321 ms | 0.392 ms | 1,066 | 61,105 |
+| 10,000 | 3.16 ms | 4.39 ms | 1,067 | 978,622 |
+| 100,000 | 31.68 ms | 45.93 ms | 1,080 | 12,971,719 |
+
+### Live heap during collection
+
+[TestOrderingLiveHeap](../internal/executor/memory_test.go) generates fresh records with an ID and score as the query runs. It pauses the source after the last record, waits for all keys to be evaluated and measures the heap while the sort still holds its input. Each cell shows the change in Go's `HeapAlloc` since the start of a single run in a fresh process. The test forces garbage collection before both readings.
+
+| Records | `minBy(score)` | `orderBy(score).first()` |
+| ---: | ---: | ---: |
+| 10,000 | 16.41 KiB | 3.55 MiB |
+| 100,000 | 7.05 KiB | 35.44 MiB |
+| 1,000,000 | 34.05 KiB | 352.69 MiB |
+
+The sorting buffer keeps the generated records alive, so these figures include the records themselves. Heap growth for sorting rose roughly tenfold each time the input grew tenfold. The smaller `minBy` readings include runtime variation. These snapshots measure retained memory at one point in the run, so peak usage can be higher.
+
 ## Expression evaluation
 
 The [expression benchmarks](../internal/compiler/compiler_test.go) measure one evaluation of a precompiled expression against an in-memory record. All four numeric comparisons below ran without heap allocations.
 
 | Expression | Record field | ns/op | B/op | allocs/op |
 | --- | --- | ---: | ---: | ---: |
-| `price > 100` | `price = int64(125)` | 20.12 | 0 | 0 |
-| `price > 100.0` | `price = float64(125.5)` | 20.48 | 0 | 0 |
-| `price > 100.0` | `price = int64(125)` | 21.39 | 0 | 0 |
-| `price > 100` | `price = float64(125.5)` | 21.60 | 0 | 0 |
+| `price > 100` | `price = int64(125)` | 17.58 | 0 | 0 |
+| `price > 100.0` | `price = float64(125.5)` | 19.13 | 0 | 0 |
+| `price > 100.0` | `price = int64(125)` | 19.45 | 0 | 0 |
+| `price > 100` | `price = float64(125.5)` | 18.51 | 0 | 0 |
 | `name` | `name = "BLUEBIRD"` | 17.53 | 0 | 0 |
 | `len(name)` | `name = "BLUEBIRD"` | 32.12 | 0 | 0 |
 | `contains(name, "BLUE")` | `name = "BLUEBIRD"` | 37.01 | 0 | 0 |
@@ -93,7 +120,7 @@ The [expression benchmarks](../internal/compiler/compiler_test.go) measure one e
 
 For mixed numeric comparisons, every integer from −2⁵³ through 2⁵³ can be converted exactly to `float64`. Outside that range, the evaluator uses exact rational comparison, which can allocate.
 
-Results are medians of ten runs on an Apple M1 Pro (darwin/arm64). They exclude compilation and I/O. Timings and allocations can vary with hardware, Go version and input data.
+The numeric rows show medians of five runs. The field and string rows show medians of ten runs.
 
 ## CLI output cancellation
 
@@ -124,11 +151,19 @@ Run the commands from the repository root. Record `go version`, `go env GOOS GOA
 ```sh
 go test ./internal/executor -run='^$' -bench='^BenchmarkRun$' -benchmem -count=10
 go test ./internal/executor -run='^$' -bench='^BenchmarkProjectionWidths$' -benchmem -benchtime=250ms -count=10
-go test ./internal/compiler -run='^$' -bench='^BenchmarkEvaluate(Expression|Builtin)$' -benchmem -count=10
+go test ./internal/executor -run='^$' -bench='^BenchmarkExtremaVersusOrdering$' -benchmem -count=5
+go test ./internal/compiler -run='^$' -bench='^BenchmarkEvaluateExpression$' -benchmem -count=5
+go test ./internal/compiler -run='^$' -bench='^BenchmarkEvaluateBuiltin$' -benchmem -count=10
 go test ./cmd/clinq -run='^$' -bench='^BenchmarkInterruptibleOutputWriteItem$' -benchmem -count=5
 ```
 
 The executor benchmarks report `ns/op`, `B/op` and `allocs/op` for one complete execution. For full scans, divide these figures by the input count to get per-record costs. The expression benchmarks report one evaluation per operation. Compare matching cases using medians or `benchstat`.
+
+To compare short and long strings, mixed numeric types and numbers near the precision boundary, run the ordering benchmarks by key type.
+
+```sh
+go test ./internal/executor -run='^$' -bench='^BenchmarkOrderingKeyTypes$' -benchmem -count=5
+```
 
 To include compilation, numeric comparisons, integer promotion and short-circuit evaluation, run the evaluation, compiler and executor benchmarks.
 
@@ -168,3 +203,19 @@ printf '%s\n' "$memory_dir"
 ```
 
 Divide `peak_growth` and `total_allocated` by 1,048,576 to convert bytes to MiB. The test checks the expected record count for each query.
+
+### Live heap for sorting
+
+Run each case in a fresh process and read `growth` in bytes. The million-record sort needs several hundred MiB of available memory.
+
+```sh
+memory_dir=$(mktemp -d)
+go test -c -o "$memory_dir/executor.test" ./internal/executor
+for query_case in minBy orderByFirst; do
+  for records in 10000 100000 1000000; do
+    CLINQ_MEMORY_CASE="$query_case" CLINQ_MEMORY_RECORDS="$records" \
+      "$memory_dir/executor.test" -test.run='^TestOrderingLiveHeap$' -test.v
+  done
+done
+printf '%s\n' "$memory_dir"
+```

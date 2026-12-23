@@ -33,11 +33,19 @@ For example, `where(age >= 18).select(name, age).take(2)` becomes three steps in
 
 ## Processing records
 
-The [executor](../internal/executor/executor.go) processes records as they arrive. Each run has its own workers and counters, so concurrent runs can share a plan. Each stage waits until the next one is ready to receive a record. This keeps a fast source from building up a queue of records in the pipeline.
+The [executor](../internal/executor/executor.go) processes records as they arrive. Each run has its own workers and counters, so concurrent runs can share a plan. Workers pass records through unbuffered channels. A worker can send a record only when the next stage is ready to receive it.
 
 When `take` reaches its limit, earlier stages stop and later stages finish processing the last record. This lets a query finish even when the source keeps producing records. Caller cancellation stops the whole run. The executor waits for all workers to exit before returning, so [sources and outputs](../internal/core/io.go) must cooperate with cancellation.
 
 See the [performance measurements](performance.md) for the cost of adding stages and selecting more fields.
+
+## Sorting records
+
+The compiler turns the argument to `orderBy` or `orderByDescending` into a function that computes a sort key. The [ordering worker](../internal/executor/order.go) calls it once per record and stores the record and key together in a slice private to that run. It checks each key as it arrives, so a bad key or an upstream error stops the sort before it sends any records.
+
+Once the input ends, the worker calls `slices.SortStableFunc`. For descending order it swaps the comparison operands. This keeps tied records in their original order in both directions. The worker checks for cancellation before and after sorting and while sending results. A sort already in progress can finish before cancellation takes effect.
+
+Memory grows with the number and size of the records reaching the sort. In `take(100).orderBy(age)`, the worker holds at most 100 records. In `orderBy(age).take(100)`, it holds the entire input. See [how sorting compares with `minBy`](performance.md#finding-one-record-or-sorting).
 
 ## Returning a single value
 
@@ -49,7 +57,7 @@ A terminal operation finishes the query with one value. The compiler keeps these
 - `min` and `max` keep the smallest or largest value seen so far.
 - `minBy` and `maxBy` also keep the record that produced that value.
 
-For all four minimum and maximum operations, the [executor](../internal/executor/terminal.go) evaluates the expression once per record and checks the first value even if it is the only one. It uses the [same comparison rules](../internal/eval/operator.go) as `<` and `>`, so equal values leave the first match in place. Each makes one pass and use constant extra space as the record count grows.
+For all four minimum and maximum operations, the [executor](../internal/executor/terminal.go) evaluates the expression once per record and checks the first value even if it is the only one. It uses the [same comparison rules](../internal/eval/operator.go) as `<` and `>`, so equal values leave the first match in place. Each makes one pass and uses constant extra space as the record count grows.
 
 In Go, `query.ResultKind()` tells you what your output will receive before you run the query.
 
@@ -73,7 +81,7 @@ Both paths finish with `End` on success. If a terminal encounters an error while
 | [internal/compiler](../internal/compiler) | Expression compilation, stage validation and query planning |
 | [internal/core](../internal/core) | Records, evaluators, compiled plans and I/O interfaces |
 | [internal/eval](../internal/eval) | Field lookup, operators and built-in functions |
-| [internal/executor](../internal/executor) | Streaming execution, cancellation, worker cleanup and runtime diagnostics |
+| [internal/executor](../internal/executor) | Streaming stages, sorting, terminal operations, cancellation, worker cleanup and runtime diagnostics |
 | [internal/lexer](../internal/lexer) | Splitting query text into tokens and tracking their locations |
 | [internal/parser](../internal/parser) | Shared token cursor and syntax errors |
 | [internal/parser/expression](../internal/parser/expression) | Pratt parsing and expression depth checks |

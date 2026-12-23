@@ -53,6 +53,23 @@ func (o *beginFailOutput) End(_ context.Context) error {
 	return nil
 }
 
+type benchmarkValueOutput struct {
+	recordingOutput
+	value  any
+	writes int
+}
+
+func (o *benchmarkValueOutput) WriteValue(ctx context.Context, value any) error {
+	err := ctx.Err()
+	if err != nil {
+		return err
+	}
+
+	o.value = value
+	o.writes++
+	return nil
+}
+
 type blockingOutput struct {
 	recordingOutput
 	entered chan struct{}
@@ -405,6 +422,174 @@ func (o *writeFailOutput) WriteItem(_ context.Context, _ core.Item) error {
 	return o.cause
 }
 
+func BenchmarkExtremaVersusOrdering(b *testing.B) {
+	queries := []struct {
+		name  string
+		query string
+	}{
+		{
+			name:  "MinBy",
+			query: "minBy(score)",
+		},
+		{
+			name:  "OrderByFirst",
+			query: "orderBy(score).first()",
+		},
+	}
+
+	for _, tt := range queries {
+		b.Run(tt.name, func(b *testing.B) {
+			for _, n := range []int{1_000, 10_000, 100_000} {
+				b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
+					items := benchmarkItems(n)
+					for i := range items {
+						items[i]["score"] = int64(i % 100)
+					}
+
+					plan := compilePlan(b, tt.query)
+					b.ReportAllocs()
+
+					for b.Loop() {
+						out := &benchmarkValueOutput{}
+						err := Run(b.Context(), plan, items, out)
+						if err != nil {
+							b.Fatal(err)
+						}
+
+						if out.writes != 1 || out.ends != 1 {
+							b.Fatalf("unexpected output lifecycle: %+v", out)
+						}
+
+						if !reflect.DeepEqual(out.value, items[0]) {
+							b.Fatalf("got value %#v, want %#v", out.value, items[0])
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func BenchmarkOrderingKeyTypes(b *testing.B) {
+	shortKeys := make([]string, 100)
+	longKeys := make([]string, 100)
+	prefix := strings.Repeat("prefix-", 40)
+	for i := range shortKeys {
+		shortKeys[i] = fmt.Sprintf("%02d", i)
+		longKeys[i] = prefix + shortKeys[i]
+	}
+
+	keyTypes := []struct {
+		name     string
+		key      func(int) any
+		minIndex int
+		maxIndex int
+	}{
+		{
+			name: "Int64",
+			key: func(i int) any {
+				return int64(i % 100)
+			},
+			maxIndex: 99,
+		},
+		{
+			name: "StringShort",
+			key: func(i int) any {
+				return shortKeys[i%len(shortKeys)]
+			},
+			maxIndex: 99,
+		},
+		{
+			name: "StringLong",
+			key: func(i int) any {
+				return longKeys[i%len(longKeys)]
+			},
+			maxIndex: 99,
+		},
+		{
+			name: "MixedNumeric",
+			key: func(i int) any {
+				value := i % 100
+				if (i/100)%2 == 0 {
+					return int64(value)
+				}
+				return float64(value)
+			},
+			maxIndex: 99,
+		},
+		{
+			name: "MixedNumericBoundary",
+			key: func(i int) any {
+				if i%2 == 0 {
+					return int64(9007199254740993)
+				}
+				return float64(9007199254740992)
+			},
+			minIndex: 1,
+		},
+	}
+
+	queries := []struct {
+		name    string
+		query   string
+		maximum bool
+	}{
+		{
+			name:  "MinBy",
+			query: "minBy(score)",
+		},
+		{
+			name:  "OrderByFirst",
+			query: "orderBy(score).first()",
+		},
+		{
+			name:    "OrderByDescendingFirst",
+			query:   "orderByDescending(score).first()",
+			maximum: true,
+		},
+	}
+
+	for _, keyType := range keyTypes {
+		b.Run(keyType.name, func(b *testing.B) {
+			for _, n := range []int{1_000, 10_000, 100_000} {
+				b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
+					items := benchmarkItems(n)
+					for i := range items {
+						items[i]["score"] = keyType.key(i)
+					}
+
+					for _, query := range queries {
+						b.Run(query.name, func(b *testing.B) {
+							plan := compilePlan(b, query.query)
+							wantIndex := keyType.minIndex
+							if query.maximum {
+								wantIndex = keyType.maxIndex
+							}
+
+							b.ReportAllocs()
+							for b.Loop() {
+								out := &benchmarkValueOutput{}
+								err := Run(b.Context(), plan, items, out)
+								if err != nil {
+									b.Fatal(err)
+								}
+
+								if out.writes != 1 || out.ends != 1 {
+									b.Fatalf("unexpected output lifecycle: %+v", out)
+								}
+
+								if !reflect.DeepEqual(out.value, items[wantIndex]) {
+									b.Fatalf("got value %#v, want %#v", out.value, items[wantIndex])
+								}
+							}
+						})
+					}
+				})
+			}
+		})
+	}
+}
+
 func BenchmarkProjectionWidths(b *testing.B) {
 	const n = 10_000
 
@@ -667,6 +852,71 @@ func TestRunCancellationDuringBegin(t *testing.T) {
 
 			if src.started.Load() || out.begins != 1 || out.ends != 0 {
 				t.Fatal("unexpected source or output lifecycle")
+			}
+		})
+	}
+}
+
+func TestRunCancellationDuringCollection(t *testing.T) {
+	for _, query := range []string{
+		"first()",
+		"last()",
+		"min(id)",
+		"max(id)",
+		"minBy(id)",
+		"maxBy(id)",
+		"orderBy(id)",
+		"orderByDescending(id)",
+	} {
+		t.Run(query, func(t *testing.T) {
+			testCtx, timeout := context.WithTimeout(t.Context(), 5*time.Second)
+			defer timeout()
+
+			ctx, cancel := context.WithCancel(testCtx)
+			defer cancel()
+
+			source := blockingSource{
+				started: make(chan struct{}),
+				exited:  make(chan struct{}),
+			}
+
+			out := &recordingValueOutput{
+				sourceExited: source.exited,
+			}
+
+			plan := compilePlan(t, query)
+			done := make(chan error, 1)
+
+			go func() {
+				done <- Run(ctx, plan, source, out)
+			}()
+
+			select {
+			case <-source.started:
+			case <-testCtx.Done():
+				t.Fatalf("waiting for source: %v", testCtx.Err())
+			}
+
+			cancel()
+
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("got error %v, want context.Canceled", err)
+				}
+
+			case <-testCtx.Done():
+				t.Fatalf("waiting for Run: %v", testCtx.Err())
+			}
+
+			if out.begins != 1 || out.valueWrites != 0 || out.ends != 0 {
+				t.Fatalf("unexpected output lifecycle: %+v", out)
+			}
+
+			select {
+			case <-source.exited:
+			default:
+				t.Fatal("source has not exited after Run")
 			}
 		})
 	}
@@ -1904,6 +2154,528 @@ func TestRunNonBooleanPredicate(t *testing.T) {
 	}
 }
 
+func TestRunOrdering(t *testing.T) {
+	records := sliceSource{
+		{
+			"name":  "C",
+			"score": int64(5),
+		},
+		{
+			"name":  "A",
+			"score": int64(2),
+		},
+		{
+			"name":  "B",
+			"score": float64(2),
+		},
+	}
+
+	stringRecords := sliceSource{
+		{"name": "A", "score": "b"},
+		{"name": "B", "score": "a"},
+		{"name": "C", "score": "a"},
+	}
+
+	largeRecords := sliceSource{
+		{"score": int64(9007199254740993)},
+		{"score": float64(9007199254740992)},
+	}
+
+	tests := []struct {
+		name  string
+		query string
+		items sliceSource
+		want  []core.Item
+	}{
+		{
+			name:  "empty",
+			query: "orderBy(score)",
+		},
+		{
+			name:  "ascending keeps ties",
+			query: "orderBy(score)",
+			items: records,
+			want: []core.Item{
+				records[1],
+				records[2],
+				records[0],
+			},
+		},
+		{
+			name:  "descending keeps ties",
+			query: "orderByDescending(score)",
+			items: records,
+			want: []core.Item{
+				records[0],
+				records[1],
+				records[2],
+			},
+		},
+		{
+			name:  "take before ordering",
+			query: "take(2).orderBy(score)",
+			items: records,
+			want: []core.Item{
+				records[1],
+				records[0],
+			},
+		},
+		{
+			name:  "take after ordering",
+			query: "orderBy(score).take(2)",
+			items: records,
+			want: []core.Item{
+				records[1],
+				records[2],
+			},
+		},
+		{
+			name:  "strings ascending keep ties",
+			query: "orderBy(score)",
+			items: stringRecords,
+			want: []core.Item{
+				stringRecords[1],
+				stringRecords[2],
+				stringRecords[0],
+			},
+		},
+		{
+			name:  "strings descending keep ties",
+			query: "orderByDescending(score)",
+			items: stringRecords,
+			want: []core.Item{
+				stringRecords[0],
+				stringRecords[1],
+				stringRecords[2],
+			},
+		},
+		{
+			name:  "large mixed numbers ascending",
+			query: "orderBy(score)",
+			items: largeRecords,
+			want: []core.Item{
+				largeRecords[1],
+				largeRecords[0],
+			},
+		},
+		{
+			name:  "large mixed numbers descending",
+			query: "orderByDescending(score)",
+			items: largeRecords,
+			want: []core.Item{
+				largeRecords[0],
+				largeRecords[1],
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			out := &recordingOutput{}
+			err := Run(ctx, compilePlan(t, tt.query), tt.items, out)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if !reflect.DeepEqual(out.items, tt.want) {
+				t.Fatalf("got records %#v, want %#v", out.items, tt.want)
+			}
+
+			if out.kind != core.Records || out.begins != 1 || out.ends != 1 {
+				t.Fatalf("unexpected output lifecycle: %+v", out)
+			}
+		})
+	}
+}
+
+func TestRunOrderingCancellationDuringEmission(t *testing.T) {
+	for _, query := range []string{"orderBy(id)", "orderByDescending(id)"} {
+		t.Run(query, func(t *testing.T) {
+			testCtx, timeout := context.WithTimeout(t.Context(), 5*time.Second)
+			defer timeout()
+
+			ctx, cancel := context.WithCancel(testCtx)
+			defer cancel()
+
+			source := countTestSource{
+				source: sliceSource{
+					{"id": int64(2)},
+					{"id": int64(1)},
+				},
+				exited: make(chan struct{}),
+			}
+
+			out := &blockingOutput{
+				entered: make(chan struct{}),
+				exited:  make(chan struct{}),
+			}
+
+			plan := compilePlan(t, query)
+			done := make(chan error, 1)
+
+			go func() {
+				done <- Run(ctx, plan, source, out)
+			}()
+
+			select {
+			case <-out.entered:
+			case <-testCtx.Done():
+				t.Fatalf("waiting for output: %v", testCtx.Err())
+			}
+
+			select {
+			case <-source.exited:
+			default:
+				t.Fatal("source has not exited before sorted output")
+			}
+
+			cancel()
+
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("got error %v, want context.Canceled", err)
+				}
+
+			case <-testCtx.Done():
+				t.Fatalf("waiting for Run: %v", testCtx.Err())
+			}
+
+			select {
+			case <-out.exited:
+			default:
+				t.Fatal("output has not exited after Run")
+			}
+
+			if out.begins != 1 || out.ends != 0 {
+				t.Fatalf("unexpected output lifecycle: %+v", out)
+			}
+		})
+	}
+}
+
+func TestRunOrderingEvaluatesKeyOncePerRecord(t *testing.T) {
+	tests := []struct {
+		name string
+		kind core.StepKind
+	}{
+		{
+			name: "ascending",
+			kind: core.SortAscending,
+		},
+		{
+			name: "descending",
+			kind: core.SortDescending,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			calls := make(map[int64]int)
+			key := func(item core.Item) (any, error) {
+				id := item["id"].(int64)
+				calls[id]++
+				return item["score"], nil
+			}
+
+			plan := core.NewPlan([]core.Step{
+				{
+					Kind: tt.kind,
+					Key:  key,
+				},
+			})
+
+			source := sliceSource{
+				{
+					"id":    int64(1),
+					"score": int64(3),
+				},
+				{
+					"id":    int64(2),
+					"score": int64(1),
+				},
+				{
+					"id":    int64(3),
+					"score": int64(2),
+				},
+			}
+
+			out := &recordingOutput{}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			err := Run(ctx, plan, source, out)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			want := map[int64]int{1: 1, 2: 1, 3: 1}
+			if !reflect.DeepEqual(calls, want) {
+				t.Fatalf("got key calls %v, want %v", calls, want)
+			}
+
+			if len(out.items) != 3 || out.begins != 1 || out.ends != 1 {
+				t.Fatalf("unexpected output lifecycle: %+v", out)
+			}
+		})
+	}
+}
+
+func TestRunOrderingInvalidKeys(t *testing.T) {
+	tests := []struct {
+		name           string
+		items          sliceSource
+		wantRecord     int64
+		wantExpression bool
+	}{
+		{
+			name: "missing field",
+			items: sliceSource{
+				{"id": int64(1)},
+			},
+			wantRecord:     1,
+			wantExpression: true,
+		},
+		{
+			name: "null",
+			items: sliceSource{
+				{"score": nil},
+			},
+			wantRecord: 1,
+		},
+		{
+			name: "boolean",
+			items: sliceSource{
+				{"score": true},
+			},
+			wantRecord: 1,
+		},
+		{
+			name: "array",
+			items: sliceSource{
+				{"score": []any{}},
+			},
+			wantRecord: 1,
+		},
+		{
+			name: "NaN",
+			items: sliceSource{
+				{"score": math.NaN()},
+			},
+			wantRecord:     1,
+			wantExpression: true,
+		},
+		{
+			name: "mixed families after a valid record",
+			items: sliceSource{
+				{"score": int64(1)},
+				{"score": "two"},
+			},
+			wantRecord: 2,
+		},
+	}
+
+	for _, name := range []string{"orderBy", "orderByDescending"} {
+		for _, tt := range tests {
+			t.Run(name+"/"+tt.name, func(t *testing.T) {
+				query := "skip(1)." + name + "(score)"
+				items := append(sliceSource{{"id": int64(0)}}, tt.items...)
+
+				source := countTestSource{
+					source: items,
+					exited: make(chan struct{}),
+				}
+
+				out := &recordingOutput{}
+
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+
+				err := Run(ctx, compilePlan(t, query), source, out)
+
+				var runErr *Error
+				if !errors.As(err, &runErr) {
+					t.Fatalf("got error %v, want *Error", err)
+				}
+
+				if runErr.Phase != "evaluate" ||
+					runErr.Stage != name ||
+					runErr.StageIndex != 2 ||
+					runErr.Record != tt.wantRecord ||
+					runErr.Span == nil {
+					t.Fatalf("unexpected error context: %+v", runErr)
+				}
+
+				highlight := name + "(score)"
+				if tt.wantExpression {
+					highlight = "score"
+				}
+
+				start := strings.Index(query, highlight)
+				if runErr.Span.Start.Offset != start ||
+					runErr.Span.End.Offset != start+len(highlight) {
+					t.Fatalf("unexpected error span: %+v", runErr.Span)
+				}
+
+				if out.begins != 1 || len(out.items) != 0 || out.ends != 0 {
+					t.Fatalf("unexpected output lifecycle: %+v", out)
+				}
+
+				select {
+				case <-source.exited:
+				default:
+					t.Fatal("source has not exited after Run")
+				}
+			})
+		}
+	}
+}
+
+func TestRunOrderingSourceDemand(t *testing.T) {
+	tests := []struct {
+		name        string
+		query       string
+		waitForStop bool
+		wantError   bool
+	}{
+		{
+			name:        "take before sort stops early",
+			query:       "take(1).orderBy(id)",
+			waitForStop: true,
+		},
+		{
+			name:      "sort before take observes late error",
+			query:     "orderBy(id).take(1)",
+			wantError: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cause := errors.New("source failed after one record")
+			source := afterItemFailureSource{
+				cause:       cause,
+				waitForStop: tt.waitForStop,
+				exited:      make(chan struct{}),
+			}
+
+			out := &recordingOutput{}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			err := Run(ctx, compilePlan(t, tt.query), source, out)
+			if tt.wantError {
+				if !errors.Is(err, cause) {
+					t.Fatalf("got error %v, want %v", err, cause)
+				}
+
+				if out.begins != 1 || len(out.items) != 0 || out.ends != 0 {
+					t.Fatalf("unexpected output lifecycle: %+v", out)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				want := []core.Item{{"id": int64(1)}}
+				if !reflect.DeepEqual(out.items, want) ||
+					out.begins != 1 || out.ends != 1 {
+					t.Fatalf("unexpected output: %+v", out)
+				}
+			}
+
+			select {
+			case <-source.exited:
+			default:
+				t.Fatal("source has not exited after Run")
+			}
+		})
+	}
+}
+
+func TestRunOrderingWithTerminal(t *testing.T) {
+	records := sliceSource{
+		{
+			"name":  "C",
+			"score": int64(5),
+		},
+		{
+			"name":  "A",
+			"score": int64(2),
+		},
+		{
+			"name":  "B",
+			"score": float64(2),
+		},
+	}
+
+	tests := []struct {
+		query string
+		items sliceSource
+		want  any
+	}{
+		{
+			query: "orderBy(score).first()",
+			items: records,
+			want:  records[1],
+		},
+		{
+			query: "orderByDescending(score).first()",
+			items: records,
+			want:  records[0],
+		},
+		{
+			query: "orderBy(score).last()",
+			items: records,
+			want:  records[0],
+		},
+		{
+			query: "orderBy(score).count()",
+			items: records,
+			want:  int64(3),
+		},
+		{
+			query: "orderBy(score).minBy(score)",
+			items: records,
+			want:  records[1],
+		},
+		{
+			query: "orderBy(score).first()",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			source := countTestSource{
+				source: tt.items,
+				exited: make(chan struct{}),
+			}
+
+			out := &recordingValueOutput{
+				sourceExited: source.exited,
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			err := Run(ctx, compilePlan(t, tt.query), source, out)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if !reflect.DeepEqual(out.value, tt.want) ||
+				out.valueWrites != 1 || out.ends != 1 {
+				t.Fatalf("got output %+v, want value %#v", out, tt.want)
+			}
+		})
+	}
+}
+
 func TestRunPipeline(t *testing.T) {
 	plan := compilePlan(t, "where(age >= 18).select(name).take(2)")
 
@@ -2282,6 +3054,18 @@ func TestRunRejectsInvalidPlans(t *testing.T) {
 			name: "maxBy without key",
 			plan: core.NewTerminalPlan(nil, core.Terminal{Kind: core.MaxBy}),
 		},
+		{
+			name: "ascending order without key",
+			plan: core.NewPlan([]core.Step{
+				{Kind: core.SortAscending},
+			}),
+		},
+		{
+			name: "descending order without key",
+			plan: core.NewPlan([]core.Step{
+				{Kind: core.SortDescending},
+			}),
+		},
 	}
 
 	for _, tt := range tests {
@@ -2444,69 +3228,6 @@ func TestRunSourceFailureDemand(t *testing.T) {
 
 			select {
 			case <-src.exited:
-			default:
-				t.Fatal("source has not exited after Run")
-			}
-		})
-	}
-}
-
-func TestRunTerminalCancellationDuringCollection(t *testing.T) {
-	for _, query := range []string{
-		"first()",
-		"last()",
-		"min(id)",
-		"max(id)",
-		"minBy(id)",
-		"maxBy(id)",
-	} {
-		t.Run(query, func(t *testing.T) {
-			testCtx, timeout := context.WithTimeout(t.Context(), 5*time.Second)
-			defer timeout()
-
-			ctx, cancel := context.WithCancel(testCtx)
-			defer cancel()
-
-			source := blockingSource{
-				started: make(chan struct{}),
-				exited:  make(chan struct{}),
-			}
-
-			out := &recordingValueOutput{
-				sourceExited: source.exited,
-			}
-
-			plan := compilePlan(t, query)
-			done := make(chan error, 1)
-
-			go func() {
-				done <- Run(ctx, plan, source, out)
-			}()
-
-			select {
-			case <-source.started:
-			case <-testCtx.Done():
-				t.Fatalf("waiting for source: %v", testCtx.Err())
-			}
-
-			cancel()
-
-			select {
-			case err := <-done:
-				if !errors.Is(err, context.Canceled) {
-					t.Fatalf("got error %v, want context.Canceled", err)
-				}
-
-			case <-testCtx.Done():
-				t.Fatalf("waiting for Run: %v", testCtx.Err())
-			}
-
-			if out.begins != 1 || out.valueWrites != 0 || out.ends != 0 {
-				t.Fatalf("unexpected output lifecycle: %+v", out)
-			}
-
-			select {
-			case <-source.exited:
 			default:
 				t.Fatal("source has not exited after Run")
 			}

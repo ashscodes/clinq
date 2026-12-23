@@ -94,6 +94,62 @@ func TestCompareOrdered(t *testing.T) {
 	}
 }
 
+func TestCompareValidated(t *testing.T) {
+	tests := []struct {
+		left  any
+		right any
+		want  int
+	}{
+		{
+			left:  "A",
+			right: "a",
+			want:  -1,
+		},
+		{
+			left:  int64(2),
+			right: float64(2),
+			want:  0,
+		},
+		{
+			left:  int64(9007199254740993),
+			right: float64(9007199254740992),
+			want:  1,
+		},
+		{
+			left:  int64(math.MaxInt64),
+			right: float64(1 << 63),
+			want:  -1,
+		},
+		{
+			left:  int64(math.MinInt64),
+			right: -float64(1 << 63),
+			want:  0,
+		},
+	}
+
+	for _, tt := range tests {
+		got := CompareValidated(tt.left, tt.right)
+		if got != tt.want {
+			t.Errorf(
+				"compare(%v, %v) = %d, want %d",
+				tt.left,
+				tt.right,
+				got,
+				tt.want)
+		}
+
+		reverse := CompareValidated(tt.right, tt.left)
+		if reverse != -tt.want {
+			t.Errorf(
+				"reverse compare(%v, %v) = %d, want %d",
+				tt.right,
+				tt.left,
+				reverse,
+				-tt.want)
+		}
+	}
+}
+
 func TestNegate(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -236,5 +292,71 @@ func TestValidateOrdered(t *testing.T) {
 				t.Fatalf("unexpected error: %v", err)
 			}
 		})
+	}
+}
+
+func TestValidateOrderKey(t *testing.T) {
+	tests := []struct {
+		first any
+		key   any
+		valid bool
+	}{
+		{
+			nil,
+			nil,
+			false,
+		},
+		{
+			nil,
+			"",
+			true,
+		},
+		{
+			nil,
+			int64(0),
+			true,
+		},
+		{
+			"",
+			int64(1),
+			false,
+		},
+		{
+			int64(0),
+			"1",
+			false,
+		},
+		{
+			"a",
+			"\xff",
+			false,
+		},
+		{
+			int64(0),
+			math.Inf(1),
+			false,
+		},
+		{
+			float64(1),
+			int64(2),
+			true,
+		},
+		{
+			int64(2),
+			float64(1),
+			true,
+		},
+	}
+
+	for _, tt := range tests {
+		err := ValidateOrderKey(tt.key, tt.first)
+		if (err == nil) != tt.valid {
+			t.Errorf(
+				"first=%#v key=%#v: got %v, want valid=%t",
+				tt.first,
+				tt.key,
+				err,
+				tt.valid)
+		}
 	}
 }

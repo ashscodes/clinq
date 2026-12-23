@@ -32,6 +32,14 @@ const (
 
 	// Offset skips a specified number of records before forwarding the rest.
 	Offset
+
+	// SortAscending orders records from the smallest key to the largest,
+	// preserving the original order of records with equal keys.
+	SortAscending
+
+	// SortDescending orders records from the largest key to the smallest,
+	// preserving the original order of records with equal keys.
+	SortDescending
 )
 
 // TerminalKind identifies the final operation of a value-producing query.
@@ -105,6 +113,7 @@ type Projection struct {
 // which fields are used during execution.
 type Step struct {
 	Limit      int64        // Number of records to forward or skip.
+	Key        EvalFunc     // Expression used to obtain the ordering key.
 	Kind       StepKind     // Operation performed by this step.
 	Predicate  EvalFunc     // Expression used to decide whether to keep a record.
 	Projection []Projection // Fields included in each projected record.

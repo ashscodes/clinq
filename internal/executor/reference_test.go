@@ -45,6 +45,10 @@ var fuzzStages = []string{
 	"skip(2)",
 	"skip(32)",
 	"skip(9223372036854775807)",
+	"orderBy(id)",
+	"orderByDescending(id)",
+	"orderBy(score)",
+	"orderByDescending(score)",
 }
 
 type referenceExtremaResult struct {
@@ -72,6 +76,11 @@ func (e *referenceFailure) Unwrap() error {
 	return e.cause
 }
 
+type referenceOrderItem struct {
+	item core.Item
+	key  referenceOrderedKey
+}
+
 type referenceOrderedKey struct {
 	number *big.Rat
 	text   string
@@ -83,11 +92,14 @@ type referenceResult struct {
 }
 
 type referenceRunner struct {
-	cursor    int
-	items     []core.Item
-	ordinals  []int64
-	remaining []int64
-	steps     []core.Step
+	cursor     int
+	items      []core.Item
+	ordered    [][]referenceOrderItem
+	orderIndex []int
+	orderReady []bool
+	ordinals   []int64
+	remaining  []int64
+	steps      []core.Step
 }
 
 func (r *referenceRunner) next(i int) (core.Item, bool, error) {
@@ -102,6 +114,10 @@ func (r *referenceRunner) next(i int) (core.Item, bool, error) {
 	}
 
 	step := r.steps[i]
+	if step.Kind == core.SortAscending || step.Kind == core.SortDescending {
+		return r.nextOrder(i)
+	}
+
 	if step.Kind == core.Limit && r.remaining[i] == 0 {
 		return nil, false, nil
 	}
@@ -167,6 +183,93 @@ func (r *referenceRunner) next(i int) (core.Item, bool, error) {
 				makeReferenceFailure(err, "invalid_plan", step, i+1, r.ordinals[i])
 		}
 	}
+}
+
+func (r *referenceRunner) nextOrder(index int) (core.Item, bool, error) {
+	step := r.steps[index]
+
+	if !r.orderReady[index] {
+		var items []referenceOrderItem
+
+		for {
+			item, ok, err := r.next(index - 1)
+			if err != nil {
+				return nil, false, err
+			}
+
+			if !ok {
+				break
+			}
+
+			r.ordinals[index]++
+			value, err := step.Key(item)
+			if err != nil {
+				return nil, false, makeReferenceFailure(
+					err,
+					"evaluation",
+					step,
+					index+1,
+					r.ordinals[index])
+			}
+
+			key, valid := makeReferenceOrderedKey(value)
+			if !valid {
+				err = fmt.Errorf("invalid ordering key")
+				return nil, false, makeReferenceFailure(
+					err,
+					"invalid_order_key",
+					step,
+					index+1,
+					r.ordinals[index])
+			}
+
+			if len(items) > 0 &&
+				(key.number == nil) != (items[0].key.number == nil) {
+				err = fmt.Errorf("incompatible ordering keys")
+				return nil, false, makeReferenceFailure(
+					err,
+					"invalid_order_key",
+					step,
+					index+1,
+					r.ordinals[index])
+			}
+			items = append(items, referenceOrderItem{item: item, key: key})
+		}
+
+		for i := 1; i < len(items); i++ {
+			for j := i; j > 0; j-- {
+				left := items[j].key
+				right := items[j-1].key
+
+				var order int
+				if left.number != nil {
+					order = left.number.Cmp(right.number)
+				} else {
+					order = strings.Compare(left.text, right.text)
+				}
+
+				if step.Kind == core.SortDescending {
+					order = -order
+				}
+
+				if order >= 0 {
+					break
+				}
+				items[j], items[j-1] = items[j-1], items[j]
+			}
+		}
+
+		r.ordered[index] = items
+		r.orderReady[index] = true
+	}
+
+	position := r.orderIndex[index]
+	if position == len(r.ordered[index]) {
+		return nil, false, nil
+	}
+
+	r.orderIndex[index]++
+	return r.ordered[index][position].item, true, nil
 }
 
 func FuzzCountRun(f *testing.F) {
@@ -516,6 +619,58 @@ func FuzzFirstLastRun(f *testing.F) {
 	})
 }
 
+func FuzzOrderingRun(f *testing.F) {
+	f.Add([]byte{}, []byte{}, []byte{}, false)
+	f.Add([]byte{0, 1, 2, 3}, []byte{}, []byte{9}, false)
+	f.Add([]byte{0, 5}, []byte{9}, []byte{}, false)
+	f.Add([]byte{0, 5}, []byte{}, []byte{9}, false)
+	f.Add([]byte{4, 12, 4}, []byte{19}, []byte{18}, true)
+
+	f.Fuzz(func(t *testing.T, rows, before, after []byte, descending bool) {
+		if len(rows) > 32 {
+			rows = rows[:32]
+		}
+
+		if len(before) > 4 {
+			before = before[:4]
+		}
+
+		if len(after) > 4 {
+			after = after[:4]
+		}
+
+		query := "orderBy(score)"
+		if descending {
+			query = "orderByDescending(score)"
+		}
+
+		if len(before) > 0 {
+			query = fuzzQuery(before) + "." + query
+		}
+
+		if len(after) > 0 {
+			query += "." + fuzzQuery(after)
+		}
+
+		plan := compilePlan(t, query)
+		modelItems := fuzzExtremaItems(rows)
+		runItems := fuzzExtremaItems(rows)
+		want := runReference(plan, modelItems)
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+
+		out := &recordingOutput{}
+		err := Run(ctx, plan, sliceSource(runItems), out)
+
+		checkReferenceRun(t, want, out, err)
+
+		if !reflect.DeepEqual(runItems, modelItems) {
+			t.Fatal("Run mutated its input records")
+		}
+	})
+}
+
 func FuzzRun(f *testing.F) {
 	f.Add([]byte{}, []byte{})
 	f.Add([]byte{0, 1, 3}, []byte{0, 10, 4})
@@ -538,6 +693,9 @@ func FuzzRun(f *testing.F) {
 	f.Add([]byte{0, 1, 3}, []byte{14, 9})          // skip(1).take(1)
 	f.Add([]byte{0, 1, 3}, []byte{9, 14})          // take(1).skip(1)
 	f.Add([]byte{0, fuzzMissingID}, []byte{14, 2}) // skip(1).where(id >= 2)
+	f.Add([]byte{0, 1, 3}, []byte{18})
+	f.Add([]byte{0, 1, 3}, []byte{19, 9})
+	f.Add([]byte{0, 1, 3}, []byte{18, 19})
 
 	f.Fuzz(func(t *testing.T, rows, stages []byte) {
 		if len(rows) > 32 {
@@ -781,6 +939,61 @@ func TestReferencePipeline(t *testing.T) {
 			wantStage:      "where",
 			wantStageIndex: 1,
 			wantRecord:     1,
+		},
+		{
+			name:  "ascending is stable",
+			query: "orderBy(score)",
+			items: []core.Item{
+				{"name": "C", "score": int64(5)},
+				{"name": "A", "score": int64(2)},
+				{"name": "B", "score": float64(2)},
+			},
+			wantItems: []core.Item{
+				{"name": "A", "score": int64(2)},
+				{"name": "B", "score": float64(2)},
+				{"name": "C", "score": int64(5)},
+			},
+		},
+		{
+			name:  "descending is stable",
+			query: "orderByDescending(score)",
+			items: []core.Item{
+				{"name": "A", "score": int64(2)},
+				{"name": "B", "score": float64(2)},
+				{"name": "C", "score": int64(5)},
+			},
+			wantItems: []core.Item{
+				{"name": "C", "score": int64(5)},
+				{"name": "A", "score": int64(2)},
+				{"name": "B", "score": float64(2)},
+			},
+		},
+		{
+			name:  "sort demands later invalid key",
+			query: "orderBy(score).take(1)",
+			items: []core.Item{
+				{"score": int64(1)},
+				{"score": nil},
+			},
+			wantCategory:   "invalid_order_key",
+			wantStage:      "orderBy",
+			wantStageIndex: 1,
+			wantRecord:     2,
+		},
+		{
+			name:  "limit before sort avoids later invalid key",
+			query: "take(1).orderBy(score)",
+			items: []core.Item{
+				{"score": int64(1)},
+				{"score": nil},
+			},
+			wantItems: []core.Item{{"score": int64(1)}},
+		},
+		{
+			name:      "zero limit does not demand sort",
+			query:     "orderBy(score).take(0)",
+			items:     []core.Item{{"score": nil}},
+			wantItems: []core.Item{},
 		},
 	}
 
@@ -1028,10 +1241,13 @@ func makeReferenceOrderedKey(value any) (referenceOrderedKey, bool) {
 
 func newReferenceRunner(steps []core.Step, items []core.Item) referenceRunner {
 	runner := referenceRunner{
-		items:     items,
-		ordinals:  make([]int64, len(steps)),
-		remaining: make([]int64, len(steps)),
-		steps:     steps,
+		items:      items,
+		ordered:    make([][]referenceOrderItem, len(steps)),
+		orderIndex: make([]int, len(steps)),
+		orderReady: make([]bool, len(steps)),
+		ordinals:   make([]int64, len(steps)),
+		remaining:  make([]int64, len(steps)),
+		steps:      steps,
 	}
 
 	for i, step := range steps {
@@ -1081,6 +1297,12 @@ func referenceStageName(kind core.StepKind) string {
 
 	case core.Limit:
 		return "take"
+
+	case core.SortAscending:
+		return "orderBy"
+
+	case core.SortDescending:
+		return "orderByDescending"
 
 	default:
 		return "unknown"

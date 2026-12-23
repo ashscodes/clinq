@@ -1078,6 +1078,149 @@ func TestRunNullableTerminalOutputFormats(t *testing.T) {
 	}
 }
 
+func TestRunOrderingFailureDoesNotEmitRecords(t *testing.T) {
+	tests := []struct {
+		name       string
+		input      string
+		wantStderr string
+	}{
+		{
+			name:       "late input error",
+			input:      "{\"id\":1}\n{\"id\":\n",
+			wantStderr: "input",
+		},
+		{
+			name:       "late key error",
+			input:      "{\"id\":1}\n{\"id\":null}\n",
+			wantStderr: "evaluate",
+		},
+	}
+
+	outputs := []struct {
+		name       string
+		args       []string
+		wantStdout string
+	}{
+		{
+			name:       "JSON",
+			wantStdout: "[",
+		},
+		{
+			name: "JSONL",
+			args: []string{"--output", "jsonl"},
+		},
+	}
+
+	for _, query := range []string{"orderBy(id)", "orderByDescending(id)"} {
+		for _, tt := range tests {
+			for _, output := range outputs {
+				t.Run(query+"/"+tt.name+"/"+output.name, func(t *testing.T) {
+					args := append([]string{}, output.args...)
+					args = append(args, query)
+
+					var stdout bytes.Buffer
+					var stderr bytes.Buffer
+
+					code := run(t.Context(), args, strings.NewReader(tt.input), &stdout, &stderr)
+					if code != 1 {
+						t.Fatalf("got exit code %d, want 1; stderr: %s", code, stderr.String())
+					}
+
+					if stdout.String() != output.wantStdout {
+						t.Fatalf("got stdout %q, want %q", stdout.String(), output.wantStdout)
+					}
+
+					if !strings.Contains(stderr.String(), tt.wantStderr) {
+						t.Fatalf("got stderr %q, want %q", stderr.String(), tt.wantStderr)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestRunOrderingWorkedExample(t *testing.T) {
+	inputs := []struct {
+		name  string
+		value string
+	}{
+		{
+			name: "JSON",
+			value: `[{"name":"Ada","age":32,"active":true},` +
+				`{"name":"Bob","age":21,"active":true},` +
+				`{"name":"Cat","age":21,"active":true},` +
+				`{"name":"Dan","age":20,"active":false}]`,
+		},
+		{
+			name: "JSONL",
+			value: "{\"name\":\"Ada\",\"age\":32,\"active\":true}\n" +
+				"{\"name\":\"Bob\",\"age\":21,\"active\":true}\n" +
+				"{\"name\":\"Cat\",\"age\":21,\"active\":true}\n" +
+				"{\"name\":\"Dan\",\"age\":20,\"active\":false}\n",
+		},
+	}
+
+	queries := []struct {
+		name      string
+		query     string
+		wantJSON  string
+		wantJSONL string
+	}{
+		{
+			name:      "ascending",
+			query:     "where(age >= 18 && active).select(name, age).orderBy(age).take(1)",
+			wantJSON:  "[{\"age\":21,\"name\":\"Bob\"}]\n",
+			wantJSONL: "{\"age\":21,\"name\":\"Bob\"}\n",
+		},
+		{
+			name:      "descending",
+			query:     "where(active).select(name, age).orderByDescending(age).take(1)",
+			wantJSON:  "[{\"age\":32,\"name\":\"Ada\"}]\n",
+			wantJSONL: "{\"age\":32,\"name\":\"Ada\"}\n",
+		},
+		{
+			name:      "minimum record",
+			query:     "where(age >= 18 && active).select(name, age).minBy(age)",
+			wantJSON:  "{\"age\":21,\"name\":\"Bob\"}\n",
+			wantJSONL: "{\"age\":21,\"name\":\"Bob\"}\n",
+		},
+	}
+
+	for _, input := range inputs {
+		for _, query := range queries {
+			for _, jsonl := range []bool{false, true} {
+				name := input.name + "/" + query.name + "/JSON"
+				args := []string{query.query}
+				want := query.wantJSON
+
+				if jsonl {
+					name += "L"
+					args = []string{"--output", "jsonl", query.query}
+					want = query.wantJSONL
+				}
+
+				t.Run(name, func(t *testing.T) {
+					var stdout bytes.Buffer
+					var stderr bytes.Buffer
+
+					code := run(t.Context(), args, strings.NewReader(input.value), &stdout, &stderr)
+					if code != 0 {
+						t.Fatalf("got exit code %d, want 0; stderr: %s", code, stderr.String())
+					}
+
+					if stdout.String() != want {
+						t.Fatalf("got stdout %q, want %q", stdout.String(), want)
+					}
+
+					if stderr.Len() != 0 {
+						t.Fatalf("got stderr %q, want empty", stderr.String())
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestRunOutputWriterFailureReturnsOne(t *testing.T) {
 	stdin := strings.NewReader(`[{"name":"Alice"}]`)
 	stdout := &failureWriter{

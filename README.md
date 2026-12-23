@@ -31,7 +31,7 @@ The CLI detects JSON arrays and JSON Lines automatically. For record queries, it
 
 For a single match, finish with [`first()` or `last()`](docs/cli.md#first-and-last-matches). Both return `null` if nothing matches.
 
-For record streams, the CLI writes records as they arrive. **Check the exit status** before using the result, since a later error can leave partial output.
+Most stages stream records as they arrive. [Sorting](docs/language.md#sorting-records) holds all its input in memory before returning the first record. **Check the exit status** before using the result, since a later error can leave partial output.
 
 ## Try a larger dataset
 
@@ -68,7 +68,7 @@ The [Go API tests](clinq_test.go) show how to supply records and collect results
 
 ## Project status
 
-The CLI and Go package support the same [query stages](docs/language.md#stages), including [`min`, `max`, `minBy` and `maxBy`](docs/cli.md#minimum-and-maximum). Sorting is next. The project uses only the Go standard library.
+The CLI and Go package support the same [query stages](docs/language.md#stages), including [`orderBy` and `orderByDescending`](docs/cli.md#sorting-results). The project uses only the Go standard library.
 
 In an [in-memory benchmark](docs/performance.md#pipeline-throughput) on an Apple M1 Pro, `where(active)` processed 2.05 million records per second. This measures filtering alone, excluding compilation and JSON input and output.
 

@@ -52,8 +52,6 @@ func Add(left, right any) (any, error) {
 // It returns -1 if left is smaller, 0 if the values are equal, and 1 if left is
 // greater.
 func CompareNumbers(left, right any) (int, error) {
-	// Compare matching numeric types directly. Mixed types can also be
-	// compared directly when the integer is within the exact float64 range.
 	switch a := left.(type) {
 	case int64:
 		switch b := right.(type) {
@@ -61,45 +59,39 @@ func CompareNumbers(left, right any) (int, error) {
 			return cmp.Compare(a, b), nil
 
 		case float64:
+			if !isFinite(b) {
+				return 0, fmt.Errorf("number must be finite")
+			}
+
 			if a >= -exactIntegerLimit && a <= exactIntegerLimit {
-				if math.IsNaN(b) || math.IsInf(b, 0) {
-					return 0, fmt.Errorf("number must be finite")
-				}
 				return cmp.Compare(float64(a), b), nil
 			}
+			return compareLargeIntFloat(a, b), nil
 		}
 
 	case float64:
+		if !isFinite(a) {
+			return 0, fmt.Errorf("number must be finite")
+		}
+
 		switch b := right.(type) {
 		case float64:
-			if math.IsNaN(a) || math.IsInf(a, 0) ||
-				math.IsNaN(b) || math.IsInf(b, 0) {
+			if !isFinite(b) {
 				return 0, fmt.Errorf("number must be finite")
 			}
 			return cmp.Compare(a, b), nil
 
 		case int64:
 			if b >= -exactIntegerLimit && b <= exactIntegerLimit {
-				if math.IsNaN(a) || math.IsInf(a, 0) {
-					return 0, fmt.Errorf("number must be finite")
-				}
 				return cmp.Compare(a, float64(b)), nil
 			}
+			return -compareLargeIntFloat(b, a), nil
 		}
-	}
 
-	// Use exact rational values for larger mixed-type comparisons to avoid
-	// rounding the integer before comparing it.
-	a, err := numberRat(left)
-	if err != nil {
-		return 0, err
+	default:
+		return 0, fmt.Errorf("expected a number, got %T", left)
 	}
-
-	b, err := numberRat(right)
-	if err != nil {
-		return 0, err
-	}
-	return a.Cmp(b), nil
+	return 0, fmt.Errorf("expected a number, got %T", right)
 }
 
 // Divide returns the result of dividing left by right as a float64, even when
@@ -229,6 +221,39 @@ func Subtract(left, right any) (any, error) {
 	return result, nil
 }
 
+// compareFiniteNumbers compares two previously validated numbers.
+func compareFiniteNumbers(left, right any) int {
+	if a, ok := left.(int64); ok {
+		if b, ok := right.(int64); ok {
+			return cmp.Compare(a, b)
+		}
+		return compareIntFloat(a, right.(float64))
+	}
+
+	a := left.(float64)
+	if b, ok := right.(int64); ok {
+		return -compareIntFloat(b, a)
+	}
+	return cmp.Compare(a, right.(float64))
+}
+
+// compareIntFloat compares an integer with a finite float without rounding
+// integers outside the exact float64 range.
+func compareIntFloat(i int64, f float64) int {
+	if i >= -exactIntegerLimit && i <= exactIntegerLimit {
+		return cmp.Compare(float64(i), f)
+	}
+	return compareLargeIntFloat(i, f)
+}
+
+// compareLargeIntFloat uses exact rationals for integers outside the fast path.
+func compareLargeIntFloat(i int64, f float64) int {
+	var a, b big.Rat
+	a.SetInt64(i)
+	b.SetFloat64(f)
+	return a.Cmp(&b)
+}
+
 // exactFloat returns a finite float64 representation of a number. It returns an
 // error if converting an integer would change its value.
 func exactFloat(value any) (float64, error) {
@@ -262,20 +287,7 @@ func exactFloat(value any) (float64, error) {
 	}
 }
 
-// numberRat converts an int64 or finite float64 to its exact rational
-// representation for precision-sensitive comparisons.
-func numberRat(value any) (*big.Rat, error) {
-	switch v := value.(type) {
-	case int64:
-		return new(big.Rat).SetInt64(v), nil
-
-	case float64:
-		if math.IsNaN(v) || math.IsInf(v, 0) {
-			return nil, fmt.Errorf("number must be finite")
-		}
-		return new(big.Rat).SetFloat64(v), nil
-
-	default:
-		return nil, fmt.Errorf("expected a number, got %T", value)
-	}
+// isFinite reports whether f is neither infinite nor NaN.
+func isFinite(f float64) bool {
+	return !math.IsNaN(f) && !math.IsInf(f, 0)
 }

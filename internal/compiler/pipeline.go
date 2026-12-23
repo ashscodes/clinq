@@ -139,6 +139,28 @@ func compileCountStep(stage ast.Stage, kind core.StepKind) (core.Step, error) {
 	}, nil
 }
 
+// compileOrder compiles the expression used to determine the order of records.
+// Both ascending and descending ordering require exactly one expression.
+func compileOrder(stage ast.Stage, kind core.StepKind) (core.Step, error) {
+	if len(stage.Args) != 1 {
+		return core.Step{}, &Error{
+			Cause: fmt.Errorf("%s requires exactly one argument", stage.Name.Lexeme),
+			Span:  stage.Name.Span,
+		}
+	}
+
+	key, err := CompileExpression(stage.Args[0])
+	if err != nil {
+		return core.Step{}, err
+	}
+
+	return core.Step{
+		Kind: kind,
+		Key:  key,
+		Span: stage.Range,
+	}, nil
+}
+
 // compileSelect compiles one or more field paths into projections. The final
 // part of each field path determines its output name.
 //
@@ -214,13 +236,11 @@ func compileStage(stage ast.Stage) (core.Step, error) {
 	case "where":
 		return compileWhere(stage)
 
-	case "orderBy",
-		"orderByDescending":
+	case "orderBy":
+		return compileOrder(stage, core.SortAscending)
 
-		return core.Step{}, &Error{
-			Cause: fmt.Errorf("unsupported stage %q", stage.Name.Lexeme),
-			Span:  stage.Name.Span,
-		}
+	case "orderByDescending":
+		return compileOrder(stage, core.SortDescending)
 
 	default:
 		return core.Step{}, &Error{

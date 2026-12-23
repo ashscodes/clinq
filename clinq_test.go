@@ -209,6 +209,91 @@ func TestCountQueryCanRunInParallel(t *testing.T) {
 	}
 }
 
+func TestOrderingQueriesCanRunInParallel(t *testing.T) {
+	records := []clinq.Item{
+		{
+			"name":  "C",
+			"score": int64(5),
+		},
+		{
+			"name":  "A",
+			"score": int64(2),
+		},
+		{
+			"name":  "B",
+			"score": int64(2),
+		},
+	}
+
+	other := []clinq.Item{
+		{
+			"name":  "X",
+			"score": int64(9),
+		},
+		{
+			"name":  "Y",
+			"score": int64(3),
+		},
+	}
+
+	queries := []struct {
+		text       string
+		wantFirst  []clinq.Item
+		wantSecond []clinq.Item
+	}{
+		{
+			text:       "orderBy(score)",
+			wantFirst:  []clinq.Item{records[1], records[2], records[0]},
+			wantSecond: []clinq.Item{other[1], other[0]},
+		},
+		{
+			text:       "orderByDescending(score)",
+			wantFirst:  []clinq.Item{records[0], records[1], records[2]},
+			wantSecond: []clinq.Item{other[0], other[1]},
+		},
+	}
+
+	for _, tt := range queries {
+		t.Run(tt.text, func(t *testing.T) {
+			query, err := clinq.Compile(tt.text)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			runs := []struct {
+				name  string
+				items []clinq.Item
+				want  []clinq.Item
+			}{
+				{
+					name:  "first source",
+					items: records,
+					want:  tt.wantFirst,
+				},
+				{
+					name:  "second source",
+					items: other,
+					want:  tt.wantSecond,
+				},
+				{
+					name: "empty source",
+				},
+			}
+
+			for _, run := range runs {
+				t.Run(run.name, func(t *testing.T) {
+					t.Parallel()
+
+					out := runAndCollect(t, query, run.items)
+					if !reflect.DeepEqual(out.items, run.want) {
+						t.Fatalf("got %#v, want %#v", out.items, run.want)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestQueryCanBeReused(t *testing.T) {
 	query, err := clinq.Compile("where(active).select(name).take(1)")
 	if err != nil {
