@@ -1,10 +1,13 @@
+// Package token defines the tokens and source locations used when reading and
+// parsing a clinq query.
 package token
 
-// Kind identifies the lexical category of a token.
+// Kind identifies the type of a token, such as an identifier, number or
+// operator.
 type Kind uint16
 
 const (
-	EOF Kind = iota
+	EOF Kind = iota // EOF marks the end of the query.
 	Identifier
 	Number
 	String
@@ -31,22 +34,24 @@ const (
 	OrOr
 )
 
-// Position identifies a location in the original source.
+// Position identifies a location in the original query.
 type Position struct {
-	Column int // One-based Unicode scalar count; tabs count as one.
-	Line   int // One-based line number.
-	Offset int // Zero-based byte offset.
+	Column int // Column number, starting at 1. Each rune counts as one column.
+	Line   int // Line number, starting at 1.
+	Offset int // Byte offset from the start of the query, starting at 0.
 }
 
-// Span identifies a half-open range in the original source.
+// Span identifies a range of text in the original query. It includes the start
+// position and excludes the end position.
 type Span struct {
-	End   Position // Exclusive.
-	Start Position // Inclusive.
+	End   Position
+	Start Position
 }
 
-// Token represents a source lexeme and its location.
+// Token represents a single part of a query and its location in the original
+// text.
 type Token struct {
 	Kind   Kind
-	Lexeme string
+	Lexeme string // The original text of the token, exactly as written.
 	Span   Span
 }

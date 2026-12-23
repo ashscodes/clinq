@@ -9,6 +9,14 @@ import (
 	"syscall"
 )
 
+// newInterruptibleStdin prepares standard input for interruptible reads.
+//
+// When standard input is a pipe, its handle is duplicated so that cancellation
+// can interrupt pending reads without closing the original handle. Other input
+// types are returned unchanged.
+//
+// The returned boolean indicates whether the caller owns the stream and is
+// responsible for closing it.
 func newInterruptibleStdin() (io.ReadCloser, bool, error) {
 	stdinHandle := syscall.Handle(os.Stdin.Fd())
 	fileType, err := syscall.GetFileType(stdinHandle)

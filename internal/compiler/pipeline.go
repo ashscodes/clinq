@@ -10,9 +10,15 @@ import (
 	"github.com/ashscodes/clinq/internal/token"
 )
 
-// CompilePipeline compiles a pipeline produced by the parser. Manually
-// constructed or modified trees are not validated and may panic. Callers must
-// not modify the tree during compilation.
+// CompilePipeline converts a parsed pipeline into a reusable execution plan,
+// preserving the original order of its stages.
+//
+// Each stage and its arguments are validated during compilation. Checks that
+// depend on individual record values are deferred until execution.
+//
+// The pipeline must come from the parser. Manually constructed or modified
+// trees are not validated and may cause a panic. Callers must not modify the
+// tree during compilation.
 func CompilePipeline(tree *ast.Pipeline) (*core.Plan, error) {
 	if tree == nil || len(tree.Stages) == 0 {
 		return nil, errors.New("pipeline must contain at least one stage")
@@ -25,6 +31,8 @@ func CompilePipeline(tree *ast.Pipeline) (*core.Plan, error) {
 		if err != nil {
 			compileErr, ok := errors.AsType[*Error](err)
 			if ok {
+				// Add stage information without modifying the original error or
+				// losing the location of the expression that caused it.
 				contextual := *compileErr
 				contextual.Stage = stage.Name.Lexeme
 				contextual.StageIndex = i + 1
@@ -43,6 +51,11 @@ func CompilePipeline(tree *ast.Pipeline) (*core.Plan, error) {
 	return core.NewPlan(steps), nil
 }
 
+// compileSelect compiles one or more field paths into projections. The final
+// part of each field path determines its output name.
+//
+// For example, address.city produces an output field named city. Duplicate
+// output names are rejected during compilation.
 func compileSelect(stage ast.Stage) (core.Step, error) {
 	if len(stage.Args) == 0 {
 		return core.Step{}, &Error{
@@ -94,6 +107,11 @@ func compileSelect(stage ast.Stage) (core.Step, error) {
 	}, nil
 }
 
+// compileStage identifies a pipeline stage by name and delegates compilation to
+// the appropriate function.
+//
+// It distinguishes between recognised stages that are not yet supported and
+// unknown stage names.
 func compileStage(stage ast.Stage) (core.Step, error) {
 	switch stage.Name.Lexeme {
 	case "select":
@@ -129,6 +147,11 @@ func compileStage(stage ast.Stage) (core.Step, error) {
 	}
 }
 
+// compileTake compiles a non-negative integer literal into a limit on the
+// number of records forwarded to the next stage.
+//
+// The limit must fit within an int64. Decimal values, exponents, field
+// references and calculated expressions are rejected.
 func compileTake(stage ast.Stage) (core.Step, error) {
 	if len(stage.Args) != 1 {
 		return core.Step{}, &Error{
@@ -147,6 +170,8 @@ func compileTake(stage ast.Stage) (core.Step, error) {
 		}
 	}
 
+	// Check the original spelling so that values such as 2.0 and 2e0 are
+	// rejected even though they represent whole numbers.
 	for _, digit := range literal.Raw {
 		if digit < '0' || digit > '9' {
 			return core.Step{}, &Error{
@@ -176,6 +201,11 @@ func compileTake(stage ast.Stage) (core.Step, error) {
 	}, nil
 }
 
+// compileWhere compiles a single expression into a predicate used to filter
+// records.
+//
+// The executor checks that the predicate returns a boolean when it evaluates
+// each record.
 func compileWhere(stage ast.Stage) (core.Step, error) {
 	if len(stage.Args) != 1 {
 		return core.Step{}, &Error{
@@ -196,6 +226,8 @@ func compileWhere(stage ast.Stage) (core.Step, error) {
 	}, nil
 }
 
+// unwrapGroups removes surrounding parentheses from an expression so that its
+// underlying type can be checked during compilation.
 func unwrapGroups(expr ast.Expr) ast.Expr {
 	for {
 		group, ok := expr.(*ast.Group)

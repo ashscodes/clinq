@@ -6,13 +6,14 @@ import (
 	"github.com/ashscodes/clinq/internal/token"
 )
 
-// Error describes a syntax error and its source location.
+// Error describes a syntax error and identifies where it occurred
+// in the original query.
 type Error struct {
 	Message string
 	Span    token.Span
 }
 
-// Error formats the message and its starting position.
+// Error returns the error message with its line and column number.
 func (e *Error) Error() string {
 	return fmt.Sprintf(
 		"%s at line %d, column %d",

@@ -1,14 +1,20 @@
+// Package ast defines the abstract syntax tree (AST) used to represent a parsed
+// clinq query before compilation.
 package ast
 
 import "github.com/ashscodes/clinq/internal/token"
 
 // Expr is an expression in the query.
 type Expr interface {
+	// Span returns the location of the expression in the original query.
 	Span() token.Span
+
+	// exprNode restricts implementations of Expr to this package.
 	exprNode()
 }
 
-// Binary represents an operation with left and right operands.
+// Binary represents an operation between two expressions, such as age >= 18 or
+// price * quantity.
 type Binary struct {
 	Left     Expr
 	Operator token.Token
@@ -23,7 +29,8 @@ func (b *Binary) Span() token.Span {
 	return b.Range
 }
 
-// Call represents a named function call and its arguments.
+// Call represents a function call and its arguments, such as
+// contains(name, "John").
 type Call struct {
 	Args  []Expr
 	Name  token.Token
@@ -37,9 +44,9 @@ func (c *Call) Span() token.Span {
 	return c.Range
 }
 
-// Field represents a field path.
+// Field represents a field path, such as name or address.city.
 type Field struct {
-	Parts []string
+	Parts []string // Field names in the order they appear in the path.
 	Range token.Span
 }
 
@@ -63,11 +70,12 @@ func (g *Group) Span() token.Span {
 	return g.Range
 }
 
-// Literal represents a literal with its original spelling.
+// Literal represents a number, string, boolean or null value as it appears in
+// the original query.
 type Literal struct {
 	Kind  token.Kind
 	Range token.Span
-	Raw   string
+	Raw   string // Original text, including any quotes and escape sequences.
 }
 
 func (l *Literal) exprNode() {}
@@ -77,7 +85,8 @@ func (l *Literal) Span() token.Span {
 	return l.Range
 }
 
-// Unary represents an operator and its operand.
+// Unary represents an operator applied to a single expression, such as !active
+// or -price.
 type Unary struct {
 	Operand  Expr
 	Operator token.Token

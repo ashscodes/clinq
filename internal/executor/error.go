@@ -8,17 +8,19 @@ import (
 	"github.com/ashscodes/clinq/internal/token"
 )
 
-// Error describes a runtime failure and its execution context.
+// Error describes a failure during query execution and provides
+// additional information about where it occurred.
 type Error struct {
-	Cause      error
-	Phase      string
-	Record     int64
-	Span       *token.Span
-	Stage      string
-	StageIndex int
+	Cause      error       // The underlying error.
+	Phase      string      // Execution phase: input, evaluate or output.
+	Record     int64       // One-based record number within the stage, zero when unavailable.
+	Span       *token.Span // Location in the original query, nil when unavailable.
+	Stage      string      // Stage name, empty when unavailable.
+	StageIndex int         // One-based stage position, zero when unavailable.
 }
 
-// Error formats the execution context and cause.
+// Error returns the underlying error message with the execution phase and any
+// available stage, record and query location information.
 func (e *Error) Error() string {
 	prefix := e.Phase
 	if e.StageIndex != 0 {
@@ -32,6 +34,9 @@ func (e *Error) Error() string {
 	message := fmt.Sprintf("%s: %v", prefix, e.Cause)
 	if e.Span != nil {
 		var evalErr *eval.Error
+
+		// Avoid repeating the line and column when the underlying evaluation
+		// error already reports the same location.
 		hasPosition := errors.As(e.Cause, &evalErr) && evalErr.Span == *e.Span
 		if !hasPosition {
 			message += fmt.Sprintf(
@@ -48,6 +53,11 @@ func (e *Error) Unwrap() error {
 	return e.Cause
 }
 
+// evaluationError adds the stage name, stage position and record number to an
+// evaluation failure.
+//
+// If the underlying error identifies a specific expression in the query, its
+// location is preserved. Otherwise, the location of the entire stage is used.
 func evaluationError(
 	cause error,
 	stage string,

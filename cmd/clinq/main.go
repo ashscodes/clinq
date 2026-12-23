@@ -1,3 +1,12 @@
+// Command clinq executes LINQ-inspired queries against JSON and JSON Lines data
+// read from standard input.
+//
+// Results are written to standard output in the selected format. Help text and
+// error messages are written to standard error.
+//
+// For example, the following command selects the names of adult users.
+//
+//	clinq 'where(age >= 18).select(name)' < users.json
 package main
 
 import (
@@ -8,6 +17,8 @@ import (
 	"syscall"
 )
 
+// usage contains the command-line help text displayed when help is requested or
+// invalid arguments are supplied.
 const usage = `clinq - streaming queries for JSON data
 
 Usage:
@@ -30,9 +41,11 @@ Examples:
   cat users.json | clinq --output jsonl 'where(age >= 18).select(name)'
 `
 
+// main configures signal handling, runs the command and exits with the
+// resulting status code.
 func main() {
 	sig, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	exitCode := runWithInputFactory(
+	exitCode := runWithStreamFactories(
 		sig,
 		os.Args[1:],
 		os.Stdin,
@@ -45,6 +58,8 @@ func main() {
 		os.Stdout,
 		os.Stderr)
 
+	// Stop receiving signals before exiting because os.Exit does not run
+	// deferred functions.
 	stop()
 	os.Exit(exitCode)
 }

@@ -1,3 +1,5 @@
+// Package lexer breaks a clinq query into tokens and records their positions in
+// the original query.
 package lexer
 
 import (
@@ -6,11 +8,14 @@ import (
 	"github.com/ashscodes/clinq/internal/token"
 )
 
+// Error describes a problem encountered while reading a query and identifies
+// where it occurred.
 type Error struct {
 	Message string
 	Span    token.Span
 }
 
+// Error returns the error message with its line and column number.
 func (e *Error) Error() string {
 	return fmt.Sprintf(
 		"%s at line %d, column %d",
@@ -19,6 +24,11 @@ func (e *Error) Error() string {
 		e.Span.Start.Column)
 }
 
+// Lex breaks a query into tokens, ignoring whitespace between tokens. Each
+// token preserves its original text and location in the query.
+//
+// The returned tokens always end with an EOF token. If the query contains
+// invalid input, Lex returns the first error and no tokens.
 func Lex(source string) ([]token.Token, error) {
 	s := scanner{
 		pos: token.Position{
@@ -138,6 +148,8 @@ func Lex(source string) ([]token.Token, error) {
 	}
 }
 
+// hexDigitValue returns the numeric value of a hexadecimal digit and reports
+// whether the character is valid.
 func hexDigitValue(r rune) (uint16, bool) {
 	switch {
 	case r >= '0' && r <= '9':
@@ -151,6 +163,7 @@ func hexDigitValue(r rune) (uint16, bool) {
 	}
 }
 
+// identifierKind distinguishes true, false and null from ordinary identifiers.
 func identifierKind(name string) token.Kind {
 	switch name {
 	case "true":
@@ -164,20 +177,24 @@ func identifierKind(name string) token.Kind {
 	}
 }
 
+// isDigit reports whether a character is a decimal digit.
 func isDigit(r rune) bool {
 	return r >= '0' && r <= '9'
 }
 
+// isIdentifierContinue reports whether a character can continue an identifier.
 func isIdentifierContinue(r rune) bool {
 	return isIdentifierStart(r) || isDigit(r)
 }
 
+// isIdentifierStart reports whether a character can start an identifier.
 func isIdentifierStart(r rune) bool {
 	return r == '_' ||
 		r >= 'a' && r <= 'z' ||
 		r >= 'A' && r <= 'Z'
 }
 
+// isOperator reports whether a character can begin an operator.
 func isOperator(r rune) bool {
 	switch r {
 	case '+', '-', '*', '/', '%', '=', '!', '<', '>', '&', '|':

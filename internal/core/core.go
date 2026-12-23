@@ -1,3 +1,8 @@
+// Package core defines the shared types and interfaces used to compile and
+// execute clinq queries.
+//
+// It describes records, expression evaluators, execution plans and the
+// contracts for reading input and writing results.
 package core
 
 // EvalFunc evaluates a record without mutating it. A compiled evaluator may be

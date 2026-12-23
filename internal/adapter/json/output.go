@@ -14,21 +14,31 @@ import (
 	"github.com/ashscodes/clinq/internal/core"
 )
 
+// OutputFormat specifies how query results are encoded.
 type OutputFormat uint8
 
 const (
+	// JSON writes records as a single JSON array.
 	JSON OutputFormat = iota
+
+	// JSONL writes each record as a separate line of JSON.
 	JSONL
 )
 
+// maxJSONOutputDepth limits nesting so that generated JSON can be read back by
+// the standard library's JSON decoder.
 const maxJSONOutputDepth = 10000
 
+// output writes records to an underlying writer using the configured output
+// format.
 type output struct {
 	format    OutputFormat
 	writer    io.Writer
-	wroteItem bool
+	wroteItem bool // Indicates whether a record has already been written.
 }
 
+// Begin prepares the output for a new sequence of records. JSON output starts
+// with an opening bracket. JSON Lines requires no opening delimiter.
 func (o *output) Begin(ctx context.Context, kind core.ResultKind) error {
 	if o == nil {
 		return errors.New("JSON output is nil")
@@ -70,6 +80,8 @@ func (o *output) Begin(ctx context.Context, kind core.ResultKind) error {
 	}
 }
 
+// End completes the output by closing the JSON array and writing a trailing
+// newline. JSON Lines requires no additional output.
 func (o *output) End(ctx context.Context) error {
 	if o == nil {
 		return errors.New("JSON output is nil")
@@ -101,6 +113,13 @@ func (o *output) End(ctx context.Context) error {
 	}
 }
 
+// WriteItem encodes and writes a single record while preserving the distinction
+// between integer and floating-point values.
+//
+// The record is fully encoded before writing any separator, preventing encoding
+// errors from leaving a trailing comma in a JSON array.
+//
+// The original record and its nested values remain unchanged.
 func (o *output) WriteItem(ctx context.Context, item core.Item) error {
 	if o == nil {
 		return errors.New("JSON output is nil")
@@ -119,6 +138,8 @@ func (o *output) WriteItem(ctx context.Context, item core.Item) error {
 		return err
 	}
 
+	// The enclosing JSON array contributes one level of nesting. JSON Lines
+	// records have no surrounding container.
 	depth := 0
 	if o.format == JSON {
 		depth = 1
@@ -167,10 +188,17 @@ func (o *output) WriteItem(ctx context.Context, item core.Item) error {
 	return nil
 }
 
+// WriteValue returns an error because single-value results are not currently
+// supported.
 func (o *output) WriteValue(ctx context.Context, value any) error {
 	return errors.New("JSON output does not support value results")
 }
 
+// NewOutput creates an output that writes records to writer using the supplied
+// format.
+//
+// The caller retains ownership of the writer and is responsible for flushing or
+// closing it when necessary.
 func NewOutput(writer io.Writer, format OutputFormat) core.Output {
 	return &output{
 		format: format,
@@ -178,6 +206,11 @@ func NewOutput(writer io.Writer, format OutputFormat) core.Output {
 	}
 }
 
+// prepareJSONOutputMap prepares an object's fields for JSON encoding and checks
+// its nesting depth.
+//
+// The object is copied only when a field requires conversion. The boolean
+// reports whether a copy was created.
 func prepareJSONOutputMap(value map[string]any, depth int) (map[string]any, bool, error) {
 	if value == nil {
 		return value, false, nil
@@ -195,6 +228,8 @@ func prepareJSONOutputMap(value map[string]any, depth int) (map[string]any, bool
 			return nil, false, err
 		}
 
+		// Delay copying until the first conversion is required so that
+		// unchanged objects can be reused without additional allocations.
 		if changed && prepared == nil {
 			prepared = make(map[string]any, len(value))
 			maps.Copy(prepared, value)
@@ -211,6 +246,14 @@ func prepareJSONOutputMap(value map[string]any, depth int) (map[string]any, bool
 	return prepared, true, nil
 }
 
+// prepareJSONOutputValue prepares a value for JSON encoding and checks the
+// nesting depth of objects and arrays in a single traversal.
+//
+// Floating-point values that represent whole numbers are formatted so that
+// reading them back preserves their floating-point type.
+//
+// Objects and arrays are copied only when a nested value requires conversion.
+// The boolean reports whether the value changed.
 func prepareJSONOutputValue(original any, depth int) (any, bool, error) {
 	switch value := original.(type) {
 	case float64:
@@ -219,6 +262,9 @@ func prepareJSONOutputValue(original any, depth int) (any, bool, error) {
 		}
 
 		number := strconv.FormatFloat(value, 'g', -1, 64)
+
+		// A number without a decimal point or exponent would be interpreted as
+		// an integer when read back.
 		if !strings.ContainsAny(number, ".eE") {
 			number += ".0"
 		}
@@ -278,13 +324,20 @@ func prepareJSONOutputValue(original any, depth int) (any, bool, error) {
 	}
 }
 
+// requiresJSONFloatPreparation reports whether a finite floating-point value
+// represents a whole number and requires special formatting to preserve its
+// type during JSON encoding.
 func requiresJSONFloatPreparation(value float64) bool {
+	// Leave non-finite values unchanged so that the JSON encoder reports the
+	// encoding error.
 	if math.IsNaN(value) || math.IsInf(value, 0) {
 		return false
 	}
 	return math.Trunc(value) == value
 }
 
+// writeBytes writes data to the supplied writer and returns io.ErrShortWrite if
+// fewer bytes are written than expected without an accompanying error.
 func writeBytes(w io.Writer, data []byte) error {
 	n, err := w.Write(data)
 	if err != nil {

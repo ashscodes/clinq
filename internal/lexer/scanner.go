@@ -7,11 +7,15 @@ import (
 	"github.com/ashscodes/clinq/internal/token"
 )
 
+// scanner reads a query and tracks the current position as characters are
+// consumed.
 type scanner struct {
 	pos    token.Position
 	source string
 }
 
+// advance consumes the next rune and updates the current position. It treats
+// CR, LF and CRLF as a single line break.
 func (s *scanner) advance() (rune, error) {
 	r, width, err := s.peek()
 	if err != nil {
@@ -43,11 +47,16 @@ func (s *scanner) advance() (rune, error) {
 	return r, nil
 }
 
+// hasDigitAfterDot reports whether the current dot is followed by a decimal
+// digit.
 func (s *scanner) hasDigitAfterDot() bool {
 	dotOffset := s.pos.Offset
 	return dotOffset+1 < len(s.source) && isDigit(rune(s.source[dotOffset+1]))
 }
 
+// peek returns the next rune and its width in bytes without advancing the
+// scanner. At the end of the query, it returns a width of zero and no error.
+// Invalid UTF-8 returns an error.
 func (s *scanner) peek() (rune, int, error) {
 	if s.pos.Offset >= len(s.source) {
 		return 0, 0, nil
@@ -70,6 +79,8 @@ func (s *scanner) peek() (rune, int, error) {
 	return r, width, nil
 }
 
+// scanEscape consumes and validates an escape sequence beginning with a
+// backslash.
 func (s *scanner) scanEscape() error {
 	start := s.pos
 
@@ -120,6 +131,8 @@ func (s *scanner) scanEscape() error {
 	}
 }
 
+// scanHexCodeUnit consumes the 'u' and four hexadecimal digits of a Unicode
+// escape and returns the resulting UTF-16 code unit.
 func (s *scanner) scanHexCodeUnit(start token.Position) (uint16, error) {
 	_, err := s.advance()
 	if err != nil {
@@ -153,6 +166,10 @@ func (s *scanner) scanHexCodeUnit(start token.Position) (uint16, error) {
 	return code, nil
 }
 
+// scanNumber consumes a number, including an optional fractional part and
+// exponent. A leading sign is handled as a separate token.
+//
+// A dot is part of the number only when followed by a digit.
 func (s *scanner) scanNumber() error {
 	first, _, err := s.peek()
 	if err != nil {
@@ -274,6 +291,8 @@ func (s *scanner) scanNumber() error {
 	return nil
 }
 
+// scanOperator consumes a one or two-character operator and returns its token
+// kind.
 func (s *scanner) scanOperator(start token.Position, first rune) (token.Kind, error) {
 	_, err := s.advance()
 	if err != nil {
@@ -367,6 +386,8 @@ func (s *scanner) scanOperator(start token.Position, first rune) (token.Kind, er
 	}
 }
 
+// scanString consumes a double-quoted string and validates its escape sequences
+// without decoding them.
 func (s *scanner) scanString() error {
 	start := s.pos
 
@@ -423,12 +444,15 @@ func (s *scanner) scanString() error {
 	}
 }
 
+// scanUnicodeEscape validates a Unicode escape, consuming a second escape when
+// a UTF-16 surrogate pair is required.
 func (s *scanner) scanUnicodeEscape(start token.Position) error {
 	code, err := s.scanHexCodeUnit(start)
 	if err != nil {
 		return err
 	}
 
+	// A low surrogate cannot appear without a preceding high surrogate.
 	if code >= 0xDC00 && code <= 0xDFFF {
 		return &Error{
 			Message: "unexpected low surrogate",
@@ -439,6 +463,7 @@ func (s *scanner) scanUnicodeEscape(start token.Position) error {
 		}
 	}
 
+	// Only a high surrogate requires a second Unicode escape.
 	if code < 0xD800 || code > 0xDBFF {
 		return nil
 	}
@@ -497,6 +522,8 @@ func (s *scanner) scanUnicodeEscape(start token.Position) error {
 	return nil
 }
 
+// scanWhile consumes consecutive runes that satisfy match, stopping at the
+// first unmatched rune or the end of the query.
 func (s *scanner) scanWhile(match func(rune) bool) error {
 	for {
 		r, width, err := s.peek()
@@ -515,6 +542,7 @@ func (s *scanner) scanWhile(match func(rune) bool) error {
 	}
 }
 
+// skipWhitespace consumes spaces, tabs and line breaks.
 func (s *scanner) skipWhitespace() error {
 	return s.scanWhile(func(r rune) bool {
 		return r == ' ' ||
@@ -524,9 +552,14 @@ func (s *scanner) skipWhitespace() error {
 	})
 }
 
+// unexpectedOperatorError reports an invalid operator at the given position in
+// the query.
 func unexpectedOperatorError(r rune, start, end token.Position) error {
 	return &Error{
 		Message: fmt.Sprintf("unexpected character %q", r),
-		Span:    token.Span{Start: start, End: end},
+		Span: token.Span{
+			Start: start,
+			End:   end,
+		},
 	}
 }

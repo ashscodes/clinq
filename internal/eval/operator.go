@@ -6,7 +6,9 @@ import (
 	"strings"
 )
 
-// Equal compares two scalar values.
+// Equal reports whether two scalar values are equal. Integers and
+// floating-point numbers are compared numerically. Objects and arrays cannot be
+// compared for equality.
 func Equal(left, right any) (any, error) {
 	equal, err := equalScalars(left, right)
 	if err != nil {
@@ -15,7 +17,8 @@ func Equal(left, right any) (any, error) {
 	return equal, nil
 }
 
-// Greater reports whether the left number or string is greater than the right.
+// Greater reports whether left is greater than right. Both operands must be
+// numbers or both must be strings.
 func Greater(left, right any) (any, error) {
 	order, err := compareOrdered(left, right)
 	if err != nil {
@@ -24,8 +27,8 @@ func Greater(left, right any) (any, error) {
 	return order > 0, nil
 }
 
-// GreaterEqual reports whether the left value is greater than or equal to the
-// right.
+// GreaterEqual reports whether left is greater than or equal to right. Both
+// operands must be numbers or both must be strings.
 func GreaterEqual(left, right any) (any, error) {
 	order, err := compareOrdered(left, right)
 	if err != nil {
@@ -34,7 +37,8 @@ func GreaterEqual(left, right any) (any, error) {
 	return order >= 0, nil
 }
 
-// Less reports whether the left value is less than the right.
+// Less reports whether left is less than right. Both operands must be numbers
+// or both must be strings.
 func Less(left, right any) (any, error) {
 	order, err := compareOrdered(left, right)
 	if err != nil {
@@ -43,7 +47,8 @@ func Less(left, right any) (any, error) {
 	return order < 0, nil
 }
 
-// LessEqual reports whether the left value is less than or equal to the right.
+// LessEqual reports whether left is less than or equal to right. Both operands
+// must be numbers or both must be strings.
 func LessEqual(left, right any) (any, error) {
 	order, err := compareOrdered(left, right)
 	if err != nil {
@@ -52,7 +57,8 @@ func LessEqual(left, right any) (any, error) {
 	return order <= 0, nil
 }
 
-// Negate negates a number, rejecting overflow and non-finite values.
+// Negate reverses the sign of an int64 or float64 value. It returns an error if
+// the result would overflow or the input is not a finite number.
 func Negate(value any) (any, error) {
 	switch v := value.(type) {
 	case float64:
@@ -62,6 +68,7 @@ func Negate(value any) (any, error) {
 		return -v, nil
 
 	case int64:
+		// The positive equivalent of MinInt64 exceeds MaxInt64.
 		if v == math.MinInt64 {
 			return nil, fmt.Errorf("integer negation overflow")
 		}
@@ -72,7 +79,8 @@ func Negate(value any) (any, error) {
 	}
 }
 
-// Not negates a boolean value.
+// Not returns the opposite of a boolean value. It returns an error if the
+// supplied value is not a boolean.
 func Not(value any) (any, error) {
 	boolean, ok := value.(bool)
 	if !ok {
@@ -82,7 +90,8 @@ func Not(value any) (any, error) {
 	return !boolean, nil
 }
 
-// NotEqual compares two scalar values for inequality.
+// NotEqual reports whether two scalar values differ. It follows the same
+// comparison rules as Equal.
 func NotEqual(left, right any) (any, error) {
 	equal, err := equalScalars(left, right)
 	if err != nil {
@@ -91,7 +100,12 @@ func NotEqual(left, right any) (any, error) {
 	return !equal, nil
 }
 
-// compareOrdered compares numbers exactly or strings lexicographically.
+// compareOrdered compares two numbers or two strings. Numbers are compared
+// without losing precision, and strings are compared lexicographically by their
+// UTF-8 bytes.
+//
+// It returns -1 if left is smaller, 0 if the values are equal, and 1 if left is
+// greater.
 func compareOrdered(left, right any) (int, error) {
 	err := validateValue(left)
 	if err != nil {
@@ -114,7 +128,13 @@ func compareOrdered(left, right any) (int, error) {
 	return CompareNumbers(left, right)
 }
 
-// equalScalars compares canonical scalar values, rejecting collections.
+// equalScalars compares two scalar values for equality.
+//
+// Integers and floating-point numbers are compared numerically. Strings are
+// case-sensitive, and null is equal only to null. Other values of different
+// types are considered unequal.
+//
+// Comparing an object or array returns an error.
 func equalScalars(left, right any) (bool, error) {
 	err := validateValue(left)
 	if err != nil {

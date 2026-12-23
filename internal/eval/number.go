@@ -7,9 +7,16 @@ import (
 	"math/big"
 )
 
+// exactIntegerLimit is the largest positive integer up to which every integer
+// can be represented exactly as a float64. Beyond this limit, some integers
+// lose precision during conversion.
 const exactIntegerLimit = 1 << 53
 
-// Add adds numbers, rejecting overflow and inexact integer promotion.
+// Add returns the sum of two numbers. Adding two integers produces an int64. If
+// either operand is a float64, the result is a float64.
+//
+// Add returns an error if the operation overflows or an integer cannot be
+// converted to float64 without losing precision.
 func Add(left, right any) (any, error) {
 	a, leftInt := left.(int64)
 	b, rightInt := right.(int64)
@@ -39,9 +46,14 @@ func Add(left, right any) (any, error) {
 	return result, nil
 }
 
-// CompareNumbers compares int64 and finite float64 values without losing
-// precision. It returns -1, 0, or 1 according to their ordering.
+// CompareNumbers compares two int64 or finite float64 values without losing
+// precision, including when their types differ.
+//
+// It returns -1 if left is smaller, 0 if the values are equal, and 1 if left is
+// greater.
 func CompareNumbers(left, right any) (int, error) {
+	// Compare matching numeric types directly. Mixed types can also be
+	// compared directly when the integer is within the exact float64 range.
 	switch a := left.(type) {
 	case int64:
 		switch b := right.(type) {
@@ -76,6 +88,8 @@ func CompareNumbers(left, right any) (int, error) {
 		}
 	}
 
+	// Use exact rational values for larger mixed-type comparisons to avoid
+	// rounding the integer before comparing it.
 	a, err := numberRat(left)
 	if err != nil {
 		return 0, err
@@ -88,8 +102,11 @@ func CompareNumbers(left, right any) (int, error) {
 	return a.Cmp(b), nil
 }
 
-// Divide divides numbers, rejecting zero, overflow and inexact integer
-// promotion.
+// Divide returns the result of dividing left by right as a float64, even when
+// both operands are integers.
+//
+// Divide returns an error for division by zero, overflow or an integer
+// conversion that would lose precision.
 func Divide(left, right any) (any, error) {
 	x, err := exactFloat(left)
 	if err != nil {
@@ -112,8 +129,11 @@ func Divide(left, right any) (any, error) {
 	return result, nil
 }
 
-// Multiply multiplies numbers, rejecting overflow and inexact integer
-// promotion.
+// Multiply returns the product of two numbers. Multiplying two integers
+// produces an int64. If either operand is a float64, the result is a float64.
+//
+// Multiply returns an error if the operation overflows or an integer cannot be
+// converted to float64 without losing precision.
 func Multiply(left, right any) (any, error) {
 	a, leftInt := left.(int64)
 	b, rightInt := right.(int64)
@@ -121,6 +141,8 @@ func Multiply(left, right any) (any, error) {
 	if leftInt && rightInt {
 		var overflow bool
 
+		// Check for overflow before multiplying. The appropriate boundary
+		// depends on the signs of both operands.
 		switch {
 		case a > 0 && b > 0:
 			overflow = a > math.MaxInt64/b
@@ -155,7 +177,10 @@ func Multiply(left, right any) (any, error) {
 	return result, nil
 }
 
-// Remainder returns the integer remainder, rejecting zero divisors.
+// Remainder returns the remainder of dividing left by right. Both operands must
+// be int64 values, and the divisor must be non-zero.
+//
+// A non-zero remainder has the same sign as the dividend.
 func Remainder(left, right any) (any, error) {
 	a, leftOK := left.(int64)
 	b, rightOK := right.(int64)
@@ -169,7 +194,12 @@ func Remainder(left, right any) (any, error) {
 	return a % b, nil
 }
 
-// Subtract subtracts numbers, rejecting overflow and inexact integer promotion.
+// Subtract returns the result of subtracting right from left. Subtracting two
+// integers produces an int64. If either operand is a float64, the result is a
+// float64.
+//
+// Subtract returns an error if the operation overflows or an integer cannot be
+// converted to float64 without losing precision.
 func Subtract(left, right any) (any, error) {
 	a, leftInt := left.(int64)
 	b, rightInt := right.(int64)
@@ -199,7 +229,8 @@ func Subtract(left, right any) (any, error) {
 	return result, nil
 }
 
-// exactFloat converts a number to float64 without losing integer precision.
+// exactFloat returns a finite float64 representation of a number. It returns an
+// error if converting an integer would change its value.
 func exactFloat(value any) (float64, error) {
 	switch v := value.(type) {
 	case int64:
@@ -208,6 +239,8 @@ func exactFloat(value any) (float64, error) {
 			return converted, nil
 		}
 
+		// Some integers beyond the exact range are still representable. Compare
+		// the converted value with the original integer to check.
 		order, err := CompareNumbers(v, converted)
 		if err != nil {
 			return 0, err
@@ -229,7 +262,8 @@ func exactFloat(value any) (float64, error) {
 	}
 }
 
-// numberRat converts a finite number to its exact rational value.
+// numberRat converts an int64 or finite float64 to its exact rational
+// representation for precision-sensitive comparisons.
 func numberRat(value any) (*big.Rat, error) {
 	switch v := value.(type) {
 	case int64:

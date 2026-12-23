@@ -1,3 +1,5 @@
+// Package pipeline parses a clinq query into an ordered sequence of stages and
+// their arguments.
 package pipeline
 
 import (
@@ -7,7 +9,14 @@ import (
 	"github.com/ashscodes/clinq/internal/token"
 )
 
-// Parse parses a complete stage chain using one cursor.
+// Parse reads a complete query from a sequence of tokens and returns its
+// pipeline syntax tree.
+//
+// Each stage consists of a name and a parenthesised list of arguments. Stages
+// are separated by dots, and each argument is parsed as an expression.
+//
+// The compiler determines whether a stage is supported and whether its
+// arguments are valid for that stage.
 func Parse(tokens []token.Token) (*ast.Pipeline, error) {
 	cursor, err := parser.NewCursor(tokens)
 	if err != nil {
@@ -30,6 +39,8 @@ func Parse(tokens []token.Token) (*ast.Pipeline, error) {
 		var args []ast.Expr
 		if cursor.Peek().Kind != token.RightParen {
 			for {
+				// The expression parser leaves the next comma or closing
+				// parenthesis for the pipeline parser to consume.
 				arg, err := expression.Parse(cursor)
 				if err != nil {
 					return nil, err

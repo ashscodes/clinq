@@ -1,3 +1,5 @@
+// Package parser provides the token cursor and syntax errors shared by the
+// expression and pipeline parsers.
 package parser
 
 import (
@@ -7,7 +9,9 @@ import (
 	"github.com/ashscodes/clinq/internal/token"
 )
 
-// Cursor reads tokens without advancing past EOF.
+// Cursor tracks the current position in a sequence of tokens. It allows the
+// parser to inspect and consume tokens without advancing beyond the end of the
+// query.
 type Cursor struct {
 	index  int
 	tokens []token.Token
@@ -22,8 +26,9 @@ func (c *Cursor) Advance() token.Token {
 	return current
 }
 
-// Expect consumes and returns a token of the requested kind. On mismatch, it
-// returns an error without consuming the token.
+// Expect consumes and returns the current token if it matches the requested
+// kind. Otherwise, it returns an error with the supplied message and the
+// token's location, leaving the cursor unchanged.
 func (c *Cursor) Expect(kind token.Kind, message string) (token.Token, error) {
 	current := c.Peek()
 	if current.Kind != kind {
@@ -35,8 +40,8 @@ func (c *Cursor) Expect(kind token.Kind, message string) (token.Token, error) {
 	return c.Advance(), nil
 }
 
-// Match consumes the current token if its kind matches. At EOF, matching EOF
-// returns true without advancing.
+// Match reports whether the current token matches the requested kind and
+// consumes it if it does. Matching EOF leaves the cursor unchanged.
 func (c *Cursor) Match(kind token.Kind) bool {
 	if c.Peek().Kind != kind {
 		return false
@@ -51,7 +56,11 @@ func (c *Cursor) Peek() token.Token {
 	return c.tokens[c.index]
 }
 
-// NewCursor creates a cursor over a copy of a successful lexer result.
+// NewCursor creates a cursor over a copy of the supplied tokens. Subsequent
+// changes to the original slice do not affect the cursor.
+//
+// The token sequence must contain exactly one EOF token, which must appear at
+// the end.
 func NewCursor(tokens []token.Token) (*Cursor, error) {
 	if len(tokens) == 0 || tokens[len(tokens)-1].Kind != token.EOF {
 		return nil, errors.New("parser: tokens must end with EOF")

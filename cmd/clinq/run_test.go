@@ -554,7 +554,7 @@ func TestRunDoesNotCloseBorrowedOutputOnCancellation(t *testing.T) {
 
 	stdout := &cancelOnWriteCloser{cancel: cancel}
 	var stderr bytes.Buffer
-	code := runWithInputFactory(
+	code := runWithStreamFactories(
 		ctx,
 		[]string{"--output", "jsonl", "where(true)"},
 		strings.NewReader("{\"name\":\"Alice\"}\n"),

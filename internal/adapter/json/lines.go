@@ -13,8 +13,14 @@ import (
 	"github.com/ashscodes/clinq/internal/core"
 )
 
+// decodeJSONLine decodes and normalises a single JSON Lines record. The line
+// must contain exactly one JSON object, optionally surrounded by whitespace.
+// Additional values and invalid trailing data are rejected.
 func decodeJSONLine(line []byte) (core.Item, error) {
 	decoder := stdjson.NewDecoder(bytes.NewReader(line))
+
+	// Preserve the original numeric text until it can be converted to
+	// an int64 or float64 during normalisation.
 	decoder.UseNumber()
 
 	var value any
@@ -23,6 +29,8 @@ func decodeJSONLine(line []byte) (core.Item, error) {
 		return nil, err
 	}
 
+	// A second decode must reach the end of the line. Any additional
+	// value or malformed data makes the record invalid.
 	var extra any
 	err = decoder.Decode(&extra)
 	if err == nil {
@@ -35,6 +43,8 @@ func decodeJSONLine(line []byte) (core.Item, error) {
 	return normalizeJSONRecord(value)
 }
 
+// isBlankJSONLine reports whether a line is empty or contains only JSON
+// whitespace.
 func isBlankJSONLine(line []byte) bool {
 	for _, value := range line {
 		if !isJSONWhitespace(value) {
@@ -44,6 +54,15 @@ func isBlankJSONLine(line []byte) bool {
 	return true
 }
 
+// readLines reads JSON Lines input and emits one record for each non-blank
+// line. The final record does not require a trailing newline.
+//
+// Physical line numbers and record numbers are tracked separately so that
+// errors identify the correct location, including when blank lines have been
+// skipped.
+//
+// Reading stops if decoding fails, the context is cancelled or emit returns an
+// error.
 func readLines(
 	ctx context.Context,
 	reader *bufio.Reader,
@@ -58,7 +77,12 @@ func readLines(
 			return err
 		}
 
+		// ReadBytes allows records to exceed the default token size limit
+		// imposed by bufio.Scanner.
 		line, readErr := reader.ReadBytes('\n')
+
+		// A final record may arrive alongside EOF without a trailing newline.
+		// Only a standalone EOF indicates successful completion.
 		finalLine := readErr == io.EOF
 		if readErr != nil && !finalLine {
 			return fmt.Errorf("read JSON Lines at line %d: %w", lineNumber, readErr)
@@ -71,6 +95,8 @@ func readLines(
 			continue
 		}
 
+		// Count every physical line, including blank lines, while counting
+		// only successfully decoded records towards the record number.
 		currentLine := lineNumber
 		lineNumber++
 

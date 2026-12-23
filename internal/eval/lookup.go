@@ -9,7 +9,13 @@ import (
 	"github.com/ashscodes/clinq/internal/core"
 )
 
-// Lookup resolves a field path against a record.
+// Lookup returns the value at a field path within a record. Field names are
+// case-sensitive, and each intermediate field must contain an object.
+//
+// A field containing null returns nil without an error. A missing field or an
+// invalid value returns an error.
+//
+// Only the requested path is examined. Unrelated fields are left unchecked.
 func Lookup(item core.Item, parts []string) (any, error) {
 	if item == nil {
 		return nil, fmt.Errorf("record must not be nil")
@@ -19,6 +25,8 @@ func Lookup(item core.Item, parts []string) (any, error) {
 		return nil, fmt.Errorf("field path must not be empty")
 	}
 
+	// Treat the record as an ordinary object so that every part of the field
+	// path can be resolved in the same way.
 	var value any = map[string]any(item)
 
 	for i, part := range parts {
@@ -47,7 +55,8 @@ func Lookup(item core.Item, parts []string) (any, error) {
 	return value, nil
 }
 
-// lookupValueKind describes a value without including its contents.
+// lookupValueKind describes a value's type for error messages without exposing
+// its contents.
 func lookupValueKind(value any) string {
 	switch val := value.(type) {
 	case nil:
@@ -70,7 +79,11 @@ func lookupValueKind(value any) string {
 	}
 }
 
-// validateValue checks a value without recursively walking collections.
+// validateValue checks that a value is supported by clinq. Strings must contain
+// valid UTF-8, floating-point numbers must be finite, and objects and arrays
+// must be non-nil.
+//
+// The contents of objects and arrays are not checked recursively.
 func validateValue(value any) error {
 	switch v := value.(type) {
 	case nil, bool, int64:

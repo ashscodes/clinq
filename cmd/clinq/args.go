@@ -6,19 +6,33 @@ import (
 	"strings"
 )
 
+// outputFormat identifies the output format selected through the command-line
+// arguments.
 type outputFormat uint8
 
 const (
+	// outputJSON writes results as a JSON array.
 	outputJSON outputFormat = iota
+
+	// outputJSONL writes each result as a separate line of JSON.
 	outputJSONL
 )
 
+// parsedArgs holds the validated command-line arguments.
 type parsedArgs struct {
 	help         bool
 	outputFormat outputFormat
 	query        string
 }
 
+// parseArgs validates the command-line arguments and returns the requested
+// query and output format.
+//
+// The --output option may appear before or after the query. JSON is used by
+// default. A double dash ends option parsing.
+//
+// Exactly one non-empty query is required unless help is requested. Help must
+// be supplied without any other arguments.
 func parseArgs(args []string) (parsedArgs, error) {
 	result := parsedArgs{
 		outputFormat: outputJSON,
@@ -32,6 +46,8 @@ func parseArgs(args []string) (parsedArgs, error) {
 	for index := 0; index < len(args); index++ {
 		arg := args[index]
 
+		// Treat subsequent arguments as positional values, even when they begin
+		// with a hyphen.
 		if !optionsEnded && arg == "--" {
 			optionsEnded = true
 			continue

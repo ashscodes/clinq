@@ -1,3 +1,19 @@
+// Package clinq provides a LINQ-inspired query engine for processing streams of
+// structured records.
+//
+// Queries can filter records, select fields and limit results using a chain of
+// operations.
+//
+// A query is compiled once and can be executed multiple times against different
+// sources and outputs.
+//
+// For example, the following query selects the names of the first ten active
+// users aged 18 or over.
+//
+//	q, err := clinq.Compile("where(active && age >= 18).select(name).take(10)")
+//
+// Callers provide implementations of [Source] and [Output] to control
+// how records are read and results are written.
 package clinq
 
 import (
@@ -12,36 +28,73 @@ import (
 	"github.com/ashscodes/clinq/internal/parser/pipeline"
 )
 
-// Records identifies queries that produce a stream of records.
+// Records identifies queries that produce zero or more records.
 const Records = core.Records
 
-// Item is a record passed between a Source and an Output.
+// Item represents a single record containing named values. An Item must be
+// non-nil.
+//
+// Supported values are nil, bool, valid UTF-8 strings, int64, finite float64,
+// non-nil map[string]any and non-nil []any. The same rules apply to values
+// inside nested objects and arrays.
+//
+// Records and their nested values must be treated as read-only once supplied to
+// a query.
 type Item = core.Item
 
-// Output receives the results produced by a query.
+// Output receives the results of a query.
+//
+// The executor calls Begin before writing results, followed by WriteItem for
+// each resulting record. End is called only after successful processing.
+//
+// Methods are called sequentially within each execution. Records may be
+// retained but must remain read-only.
+//
+// Implementations that perform blocking operations must respond to context
+// cancellation. Earlier writes may remain visible if execution fails.
 type Output = core.Output
 
-// ResultKind identifies the kind of result produced by a query.
+// ResultKind identifies the form of output produced by a query.
 type ResultKind = core.ResultKind
 
-// Source supplies records to a query. Its Read implementation must stop
-// promptly when ctx is cancelled; cancellation does not unblock an arbitrary
-// io.Reader, so implementations must arrange to interrupt blocking I/O.
+// Source supplies records to a query in the order they are read.
+//
+// Implementations must call emit sequentially and must not retain the callback
+// after Read returns. If emit returns an error, Read must stop immediately and
+// return that error unchanged.
+//
+// Once emitted, records and their nested values must remain read-only.
+//
+// Read must return promptly when the context is cancelled. Sources that perform
+// blocking I/O must arrange to interrupt pending reads.
 type Source = core.Source
 
-// Query is a compiled query that can be run with caller-provided sources and
-// outputs.
+// Query represents a compiled query ready for execution.
+//
+// A Query can be reused across multiple executions and called concurrently with
+// independent sources and outputs.
+//
+// Queries should be created using [Compile].
 type Query struct {
 	plan *core.Plan
 }
 
-// ResultKind reports the kind of result produced by q.
+// ResultKind reports the form of output produced by the query. It can be called
+// before execution to determine how results should be handled.
 func (q *Query) ResultKind() ResultKind {
 	return q.plan.ResultKind()
 }
 
-// Run executes q using src as input and out as output. It returns an error if q
-// is nil, uninitialized, or execution fails.
+// Run executes the query, reading records from src and writing results to out.
+//
+// A query may finish before the entire source has been consumed. All execution
+// workers have exited when Run returns.
+//
+// Run returns an error if the query is nil or uninitialised, the context is
+// cancelled before successful completion, or an error occurs while reading,
+// evaluating or writing records.
+//
+// The caller retains ownership of any underlying readers and writers.
 func (q *Query) Run(ctx context.Context, src Source, out Output) error {
 	if q == nil || q.plan == nil {
 		return errors.New("query is nil or uninitialized")
@@ -49,8 +102,15 @@ func (q *Query) Run(ctx context.Context, src Source, out Output) error {
 	return executor.Run(ctx, q.plan, src, out)
 }
 
-// Compile parses and compiles query text into a reusable Query. Errors are
-// wrapped with the phase that failed: lex, parse, or compile.
+// Compile parses and validates a query and returns a reusable [Query].
+//
+// Compilation checks the query syntax, stage names, arguments and supported
+// operations without reading any input records.
+//
+// Checks that depend on individual record values are deferred until execution.
+//
+// If compilation fails, the returned error identifies whether the failure
+// occurred during lexing, parsing or compilation.
 func Compile(text string) (*Query, error) {
 	tokens, err := lexer.Lex(text)
 	if err != nil {

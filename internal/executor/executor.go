@@ -1,3 +1,8 @@
+// Package executor runs compiled queries against a source of records and writes
+// the results to an output.
+//
+// It connects pipeline stages, manages their workers and coordinates
+// cancellation, early completion and error handling.
 package executor
 
 import (
@@ -10,8 +15,18 @@ import (
 	"github.com/ashscodes/clinq/internal/core"
 )
 
-// Run executes a plan and joins all workers before returning. A nil End result
-// completes the run, even if the caller is cancelled during finalisation.
+// Run executes a compiled plan, reading records from src and writing results to
+// out.
+//
+// Each execution creates its own workers and can safely share a plan with other
+// executions. All workers must exit before Run returns.
+//
+// A stage may finish early when it has received enough records. In that case,
+// upstream workers are stopped and the remaining input may go unread.
+//
+// Run calls End only after the pipeline completes successfully and all workers
+// have exited. A successful End completes the execution, even if the context is
+// cancelled during finalisation.
 func Run(ctx context.Context, plan *core.Plan, src core.Source, out core.Output) error {
 	if ctx == nil {
 		return errors.New("context is nil")
@@ -31,6 +46,8 @@ func Run(ctx context.Context, plan *core.Plan, src core.Source, out core.Output)
 		return err
 	}
 
+	// Give this execution its own cancellation context so that workers can be
+	// stopped without cancelling the caller's context.
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -47,6 +64,8 @@ func Run(ctx context.Context, plan *core.Plan, src core.Source, out core.Output)
 	var workers sync.WaitGroup
 	current := startSource(runCtx, &workers, src)
 
+	// Each stage reads from the preceding stage and provides the input for the
+	// next one.
 	for i, step := range steps {
 		switch step.Kind {
 		case core.Filter:
@@ -85,6 +104,8 @@ func Run(ctx context.Context, plan *core.Plan, src core.Source, out core.Output)
 		}
 	}
 
+	// Stop the final stream so that upstream workers can exit. Keep the
+	// execution context active on success so that output can be finalised.
 	current.stop()
 	if runErr != nil || ctx.Err() != nil {
 		cancel()
@@ -108,7 +129,8 @@ func Run(ctx context.Context, plan *core.Plan, src core.Source, out core.Output)
 	return nil
 }
 
-// nilEndpoint also detects nil pointers stored inside interfaces.
+// nilEndpoint reports whether a source or output is nil, including when an
+// interface contains a nil pointer.
 func nilEndpoint(value any) bool {
 	if value == nil {
 		return true
@@ -118,6 +140,11 @@ func nilEndpoint(value any) bool {
 	return ref.Kind() == reflect.Pointer && ref.IsNil()
 }
 
+// outputError adds execution context to an output failure. If the output
+// returns the caller's context error directly, that error is returned
+// unchanged.
+//
+// Wrapped errors retain their additional information.
 func outputError(ctx context.Context, cause error) error {
 	callerErr := ctx.Err()
 	if callerErr != nil && cause == callerErr {
@@ -130,6 +157,11 @@ func outputError(ctx context.Context, cause error) error {
 	}
 }
 
+// validatePlan checks that a plan contains supported steps and that each step
+// has the information required for execution.
+//
+// It returns a copy of the validated steps so that invalid plans can be
+// rejected before reading input or writing output.
 func validatePlan(plan *core.Plan) ([]core.Step, error) {
 	if plan == nil {
 		return nil, errors.New("plan is nil")

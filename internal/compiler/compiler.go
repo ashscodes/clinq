@@ -1,3 +1,7 @@
+// Package compiler converts parsed queries into reusable execution plans.
+//
+// It validates pipeline stages, resolves operators and built-in functions, and
+// compiles expressions into functions that evaluate individual records.
 package compiler
 
 import (
@@ -15,7 +19,8 @@ import (
 	"github.com/ashscodes/clinq/internal/token"
 )
 
-// Error describes a compilation error and its source location.
+// Error describes a compilation failure and identifies where it occurred in the
+// original query. Pipeline errors also include the stage name and position.
 type Error struct {
 	Cause      error
 	Message    string // Optional display message; an empty message uses Cause.
@@ -24,7 +29,8 @@ type Error struct {
 	StageIndex int    // One-based stage index, zero when unavailable.
 }
 
-// Error formats the cause, source position and optional stage context.
+// Error returns the error message with its line and column number, including
+// the stage name and position when available.
 func (e *Error) Error() string {
 	detail := e.Message
 	if detail == "" {
@@ -48,9 +54,16 @@ func (e *Error) Unwrap() error {
 	return e.Cause
 }
 
-// CompileExpression compiles an expression produced by the depth-checked
-// parser. Manually constructed or modified trees are not validated and may
-// panic. Callers must not modify the tree during compilation.
+// CompileExpression converts a parsed expression into a reusable function that
+// evaluates individual records.
+//
+// Operators, built-in functions and literal values are resolved during
+// compilation. Field lookups and operations that depend on record values are
+// performed during evaluation.
+//
+// The expression must come from the depth-checked parser. Manually constructed
+// or modified trees are not validated and may cause a panic. Callers must not
+// modify the tree during compilation.
 func CompileExpression(expr ast.Expr) (core.EvalFunc, error) {
 	switch node := expr.(type) {
 	case *ast.Binary:
@@ -60,6 +73,8 @@ func CompileExpression(expr ast.Expr) (core.EvalFunc, error) {
 		return compileCall(node)
 
 	case *ast.Field:
+		// Copy the field path so that later changes to the syntax tree cannot
+		// affect the compiled evaluator.
 		parts := slices.Clone(node.Parts)
 		span := node.Range
 
@@ -97,7 +112,10 @@ func CompileExpression(expr ast.Expr) (core.EvalFunc, error) {
 	}
 }
 
-// compileBinary compiles both operands and binds the operator once.
+// compileBinary resolves a binary operator and compiles both operands. During
+// evaluation, operands are evaluated from left to right.
+//
+// Logical operators are handled separately to support short-circuit evaluation.
 func compileBinary(node *ast.Binary) (core.EvalFunc, error) {
 	var operation func(any, any) (any, error)
 
@@ -176,7 +194,10 @@ func compileBinary(node *ast.Binary) (core.EvalFunc, error) {
 	}, nil
 }
 
-// compileCall resolves a function and compiles its arguments.
+// compileCall resolves a built-in function, checks the number of arguments and
+// compiles each argument.
+//
+// Arguments are evaluated from left to right before the function is called.
 func compileCall(node *ast.Call) (core.EvalFunc, error) {
 	name := node.Name.Lexeme
 	span := node.Name.Span
@@ -221,6 +242,8 @@ func compileCall(node *ast.Call) (core.EvalFunc, error) {
 		return nil, err
 	}
 
+	// Handle each argument count separately to avoid allocating an argument
+	// slice for every record.
 	if arity == 1 {
 		operation := builtin.Unary
 		return func(item core.Item) (any, error) {
@@ -268,7 +291,8 @@ func compileCall(node *ast.Call) (core.EvalFunc, error) {
 	}, nil
 }
 
-// compileLiteral decodes a literal once during compilation.
+// compileLiteral converts a literal into its Go value during compilation. The
+// returned evaluator reuses that value for every record.
 func compileLiteral(literal *ast.Literal) (core.EvalFunc, error) {
 	var value any
 	switch literal.Kind {
@@ -317,7 +341,10 @@ func compileLiteral(literal *ast.Literal) (core.EvalFunc, error) {
 	}, nil
 }
 
-// compileLogical compiles both operands and short-circuits evaluation.
+// compileLogical compiles both operands of an && or || expression.
+//
+// During evaluation, the right operand is skipped when the left operand alone
+// determines the result. Both operands must still compile successfully.
 func compileLogical(node *ast.Binary) (core.EvalFunc, error) {
 	left, err := CompileExpression(node.Left)
 	if err != nil {
@@ -367,12 +394,16 @@ func compileLogical(node *ast.Binary) (core.EvalFunc, error) {
 	}, nil
 }
 
-// compileUnary compiles a unary operation, including signed integer literals.
+// compileUnary compiles a logical or numeric negation. Directly negated integer
+// literals are resolved during compilation.
 func compileUnary(node *ast.Unary) (core.EvalFunc, error) {
 	var operation func(any) (any, error)
 
 	switch node.Operator.Kind {
 	case token.Minus:
+		// Parse the sign and digits together so that math.MinInt64 can be
+		// represented even though its positive equivalent exceeds
+		// math.MaxInt64.
 		literal, ok := node.Operand.(*ast.Literal)
 		if ok && literal.Kind == token.Number && !strings.ContainsAny(literal.Raw, ".eE") {
 			signed := "-" + literal.Raw

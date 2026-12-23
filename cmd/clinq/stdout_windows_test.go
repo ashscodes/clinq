@@ -102,7 +102,7 @@ func TestWindowsOutputHelper(t *testing.T) {
 	}()
 
 	input := `{"payload":"` + strings.Repeat("x", 2<<20) + "\"}\n"
-	exitCode := runWithInputFactory(
+	exitCode := runWithStreamFactories(
 		ctx,
 		[]string{"--output", "jsonl", "where(true)"},
 		strings.NewReader(input),

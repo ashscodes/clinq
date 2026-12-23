@@ -205,7 +205,7 @@ func TestWindowsCallerCancellationInterruptsIdleFullScan(t *testing.T) {
 	}()
 
 	go func() {
-		exitCode = runWithInputFactory(
+		exitCode = runWithStreamFactories(
 			ctx,
 			[]string{"--output", "jsonl", "where(true)"},
 			nil,
