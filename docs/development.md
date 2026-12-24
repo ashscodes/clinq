@@ -1,8 +1,18 @@
 # Development
 
-The project uses only the Go standard library. Follow the [quick start](../README.md#quick-start) to build the CLI, then run these commands from the repository root.
+The project uses only the Go standard library. Use Go 1.26 or later.
 
 ## Build and test
+
+Clone the repository and build the CLI locally.
+
+```sh
+git clone https://github.com/ashscodes/clinq.git
+cd clinq
+go build -o ./dist/clinq ./cmd/clinq
+```
+
+Use `./dist/clinq` in place of `clinq` in the [quick start](../README.md#quick-start). Run the remaining commands from the repository root.
 
 ```sh
 go build ./...
@@ -73,10 +83,24 @@ The [CI workflow](../.github/workflows/ci.yml) builds and tests the project on L
 gofmt -l .
 go vet ./...
 go build ./...
-go test -race -cover ./...
+(cd test/consumer && GOWORK=off go test -race ./... -count=1 -timeout=2m)
 ```
 
 A clean formatting check prints no filenames.
+
+### Coverage
+
+On Linux, CI runs the root module's tests with race detection and measures coverage across packages. For example, a parser test can also cover code in the lexer.
+
+```sh
+go test -race -coverpkg=./... -coverprofile=coverage.out ./... -count=1 -timeout=2m
+go tool cover -func=coverage.out
+go tool cover -html=coverage.out -o coverage.html
+```
+
+The last line of the function report gives the overall percentage of statements covered. Open `coverage.html` in a browser to see which lines ran. The report excludes the separate consumer tests and code run by the CLI binaries that the tests build and launch.
+
+To inspect a CI run, download the **coverage** artifact from the summary of the selected [GitHub Actions run](https://github.com/ashscodes/clinq/actions/workflows/ci.yml). It contains `coverage.out` and `coverage.html` and is available for 14 days.
 
 ## Fuzz testing
 

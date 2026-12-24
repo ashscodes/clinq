@@ -1,6 +1,6 @@
 # Using the command line
 
-Follow the [quick start](../README.md#quick-start) to build clinq. The examples below use a POSIX shell.
+[Install clinq](../README.md#installation) or [build it from source](development.md#build-and-test). If you built it locally, replace `clinq` with `./dist/clinq` in the commands below. The examples below use a POSIX shell.
 
 Pass the query as a single argument. You can put `--output` before or after the query. Use `--help` to see the available options.
 
@@ -26,7 +26,7 @@ Save the following array as `users.json`.
 Run the query with the default JSON output format.
 
 ```sh
-./dist/clinq 'where(age >= 18).select(name, age).take(2)' < users.json
+clinq 'where(age >= 18).select(name, age).take(2)' < users.json
 ```
 
 **Output**
@@ -45,7 +45,7 @@ Run the query with the default JSON output format.
 Use the same `users.json` file to count all the adults, including Dana.
 
 ```sh
-./dist/clinq 'where(age >= 18).count()' < users.json
+clinq 'where(age >= 18).count()' < users.json
 ```
 
 Both `--output json` and `--output jsonl` print `3` followed by a newline. An empty input or a filter that matches nobody gives `0`.
@@ -57,8 +57,8 @@ The CLI waits until it has counted every record it needs. If reading or evaluati
 Use `users.json` to find the first and last adults in the file.
 
 ```sh
-./dist/clinq 'where(age >= 18).select(name).first()' < users.json
-./dist/clinq 'where(age >= 18).select(name).last()' < users.json
+clinq 'where(age >= 18).select(name).first()' < users.json
+clinq 'where(age >= 18).select(name).last()' < users.json
 ```
 
 The first command prints `{"name":"Alice"}` and the second prints `{"name":"Dana"}`. Both output formats write a single JSON value followed by a newline.
@@ -76,8 +76,8 @@ With the default JSON output, you can see the difference between keeping a strea
 Find the youngest adult in `users.json`. The first command asks for their age and the second asks for their record.
 
 ```sh
-./dist/clinq 'where(age >= 18).min(age)' < users.json
-./dist/clinq 'where(age >= 18).minBy(age)' < users.json
+clinq 'where(age >= 18).min(age)' < users.json
+clinq 'where(age >= 18).minBy(age)' < users.json
 ```
 
 The first prints `24`. The second prints `{"age":24,"city":"Bath","name":"Charlie"}`.
@@ -91,7 +91,7 @@ All four commands write one JSON value followed by a newline in either output fo
 Find the two oldest adults in `users.json` and print their names and ages, oldest first.
 
 ```sh
-./dist/clinq --output jsonl 'where(age >= 18).orderByDescending(age).take(2).select(name, age)' < users.json
+clinq --output jsonl 'where(age >= 18).orderByDescending(age).take(2).select(name, age)' < users.json
 ```
 
 ```jsonl

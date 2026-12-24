@@ -1,26 +1,37 @@
 # clinq
 
-[![CI](https://github.com/ashscodes/clinq/actions/workflows/ci.yml/badge.svg)](https://github.com/ashscodes/clinq/actions/workflows/ci.yml) [![Go version](https://img.shields.io/github/go-mod/go-version/ashscodes/clinq)](go.mod)
+[![CI](https://github.com/ashscodes/clinq/actions/workflows/ci.yml/badge.svg)](https://github.com/ashscodes/clinq/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/ashscodes/clinq.svg)](https://pkg.go.dev/github.com/ashscodes/clinq)
+[![Go version](https://img.shields.io/github/go-mod/go-version/ashscodes/clinq)](go.mod)
+[![MIT Licence](https://img.shields.io/github/license/ashscodes/clinq)](LICENSE)
 
 A LINQ-inspired streaming query engine for JSON and JSON Lines, written in Go.
 
 Filter records with `where`, choose fields with `select` and combine `skip` and `take` to return a slice of the results. You can pipe data into the CLI or use the Go package with your own data sources.
 
-## Quick start
+## Installation
 
-Build the CLI with Go 1.26 or later. The examples below use a POSIX shell.
+clinq requires Go 1.26 or later.
+
+**CLI** — Install the `clinq` command and make sure Go's binary directory is on your `PATH`.
 
 ```sh
-git clone https://github.com/ashscodes/clinq.git
-cd clinq
-go build -o ./dist/clinq ./cmd/clinq
+go install github.com/ashscodes/clinq/cmd/clinq@latest
 ```
 
-Find the first two adults and return their names.
+**Go module** — Run this from your project's module directory to use the [Go API](#go-api) and JSON adapter.
+
+```sh
+go get github.com/ashscodes/clinq@latest
+```
+
+## Quick start
+
+Find the first two adults and return their names. The examples below use a POSIX shell.
 
 ```sh
 printf '%s\n' '{"name":"Alice","age":32}' '{"name":"Bob","age":16}' '{"name":"Charlie","age":24}' |
-  ./dist/clinq 'where(age >= 18).select(name).take(2)'
+  clinq 'where(age >= 18).select(name).take(2)'
 ```
 
 ```json
@@ -35,11 +46,11 @@ Most stages stream records as they arrive. [Sorting](docs/language.md#sorting-re
 
 ## Try a larger dataset
 
-A customer in Manchester reports that checkout stopped working. Generate 100,000 sample HTTP requests and find the first five requests from Manchester that returned HTTP 503.
+A customer in Manchester reports that checkout stopped working. From the [repository root](docs/development.md#build-and-test), generate 100,000 sample HTTP requests and find the first five requests from Manchester that returned HTTP 503.
 
 ```sh
 go run ./sample
-./dist/clinq --output jsonl \
+clinq --output jsonl \
   'where(status == 503 && client.city == "Manchester").select(time, path, error).take(5)' \
   < sample/requests.json
 ```
@@ -47,7 +58,7 @@ go run ./sample
 The first match shows a payment service failure at 14:06 UTC. To count all matching requests, keep the filter and finish with `count()`.
 
 ```sh
-./dist/clinq 'where(status == 503 && client.city == "Manchester").count()' < sample/requests.json
+clinq 'where(status == 503 && client.city == "Manchester").count()' < sample/requests.json
 ```
 
 The default sample gives `19`. Follow the [checkout incident walkthrough](sample/README.md) to investigate those requests. You can also generate the log with `make sample`.

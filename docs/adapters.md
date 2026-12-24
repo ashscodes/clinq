@@ -62,7 +62,7 @@ You own the reader and writer. Flush buffered output and close any files you ope
 
 ## Writing a source
 
-Suppose your application stores ages as Go `int` values. This source converts them before handing each record to clinq.
+To implement [`clinq.Source`](../clinq.go), provide a `Read` method. This example uses `NormalizeItem` to convert values such as an age stored as a Go `int` before handing each record to the query.
 
 ```go
 type rows []clinq.Item
@@ -90,14 +90,16 @@ A `clinq.Item` is a non-nil map. Its values can be booleans, valid UTF-8 strings
 
 [`NormalizeItem`](../normalize.go) is optional if you already supply these types. The JSON adapter handles its own conversions.
 
-- Go integers such as `int` and `int32` become `int64`. Unsigned values must fit in `int64`.
+- Built-in integer types such as `int` and `int32` become `int64`. Unsigned values must fit in `int64`. The helper rejects `uintptr`.
+- If you define a numeric type such as `type Age int`, convert its values to a supported type first, for example with `int(age)`.
 - Finite `float32` values become `float64`. For `encoding/json.Number`, `42` becomes an integer while `42.0` and `4.2e1` become floats. A string such as `"42"` stays a string.
+- A nested `clinq.Item` becomes a `map[string]any`, even inside an array. For a list of records, use `[]any{clinq.Item{"age": 32}}`. The helper doesn't accept `[]clinq.Item`.
 - The helper checks nested values and copies only the maps and slices that need to change. The result can share storage with the original. Treat both as read-only after emission.
 - Invalid values, cycles and excessive nesting return an error with the affected path and leave the input unchanged.
 
 ## Writing an output
 
-`q.ResultKind()` tells you what the query will return. Implement all four methods of `clinq.Output`. The executor calls them sequentially.
+`q.ResultKind()` tells you what the query will return. Implement all four methods of [`clinq.Output`](../clinq.go). The executor calls them sequentially.
 
 | Method | When it runs |
 | --- | --- |
