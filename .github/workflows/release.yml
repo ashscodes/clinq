@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish CLI archives
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Test tagged commit
+        run: go test ./... -count=1 -timeout=2m
+
+      - name: Test public API
+        working-directory: test/consumer
+        env:
+          GOWORK: 'off'
+        run: go test ./... -count=1 -timeout=2m
+
+      - name: Publish GitHub release
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          version: v2.20.7
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -127,3 +127,16 @@ go test ./internal/adapter/json -run='^$' -fuzz='^FuzzJSONReaderChunks$' -fuzzti
 go test ./internal/adapter/json -run='^$' -fuzz='^FuzzJSONNumericRoundTrip$' -fuzztime=30s
 go test ./adapter/json -run='^$' -fuzz='^FuzzPublicJSONRoundTrip$' -fuzztime=30s
 ```
+
+## CLI releases
+
+Pushing a tag such as `v0.1.0` starts the [release workflow](../.github/workflows/release.yml). Wait for CI to pass on the commit you want to tag. The release job runs the main and consumer tests on Linux, then publishes a GitHub release automatically. Branch pushes and prerelease tags such as `v0.1.0-rc.1` skip this workflow.
+
+[GoReleaser](../.goreleaser.yaml) builds AMD64 and ARM64 binaries for Linux, macOS and Windows. Each archive includes the CLI, README and licence. Windows uses ZIP files and the other platforms use tar.gz files. The release includes SHA-256 checksums in `checksums.txt`.
+
+To check the packages locally without publishing, run these commands in a fresh checkout with GoReleaser v2.20.7 installed. The snapshot goes into `dist/`.
+
+```sh
+goreleaser check
+goreleaser release --snapshot
+```
