@@ -1,6 +1,8 @@
 # clinq
 
 [![CI](https://github.com/ashscodes/clinq/actions/workflows/ci.yml/badge.svg)](https://github.com/ashscodes/clinq/actions/workflows/ci.yml)
+[![v0.1.0 statement coverage: 87.1%](https://img.shields.io/badge/coverage%20v0.1.0-87.1%25-brightgreen)](docs/development.md#coverage)
+[![Latest release](https://img.shields.io/github/v/release/ashscodes/clinq)](https://github.com/ashscodes/clinq/releases/latest)
 [![Go Reference](https://pkg.go.dev/badge/github.com/ashscodes/clinq.svg)](https://pkg.go.dev/github.com/ashscodes/clinq)
 [![Go version](https://img.shields.io/github/go-mod/go-version/ashscodes/clinq)](go.mod)
 [![MIT Licence](https://img.shields.io/github/license/ashscodes/clinq)](LICENSE)
@@ -11,7 +13,15 @@ Filter records with `where`, choose fields with `select` and combine `skip` and 
 
 ## Installation
 
-clinq requires Go 1.26 or later.
+### Download the CLI
+
+Download an archive from the [latest GitHub release](https://github.com/ashscodes/clinq/releases/latest). No Go installation is required.
+
+Choose `linux`, `darwin` (macOS) or `windows`, then `amd64` for 64-bit Intel or AMD processors, or `arm64` for Apple silicon and other 64-bit ARM processors. Extract the archive and move `clinq` (or `clinq.exe` on Windows) into a directory on your `PATH`.
+
+### Install with Go
+
+Both commands below require Go 1.26 or later.
 
 **CLI** — Install the `clinq` command and make sure Go's binary directory is on your `PATH`.
 
