@@ -53,47 +53,53 @@ type Item = core.Item
 
 // Output receives the results of a query.
 //
-// Begin is called before the query starts reading records. It tells the output
-// whether to expect a sequence of records or a single value.
-//
-// Queries such as where(active).take(5) call WriteItem once for each matching
-// record.
-//
-// Queries such as count() and first() call WriteValue once on success. The
-// value is an int64 for count, a number or string for min and max, or an [Item]
-// for first, last, minBy and maxBy.
-//
-// When there are no records, count returns zero and the other single-value
-// queries return nil.
-//
-// End is called after successful processing, once all workers have stopped.
-// Returning nil from End completes the query.
-//
 // Methods are called one at a time. Outputs may keep records after receiving
 // them but must not modify them.
 //
 // Operations that can block must respond to context cancellation. If a query
 // fails, earlier results may already have been written.
-type Output = core.Output
+type Output interface {
+	// Begin prepares the output for a sequence of records or a single value. It
+	// is called before the source starts reading.
+	Begin(ctx context.Context, kind ResultKind) error
+
+	// End completes the output after successful processing, once all workers
+	// have stopped. Returning nil completes the query.
+	End(ctx context.Context) error
+
+	// WriteItem receives one record from a query that produces a sequence of
+	// records.
+	WriteItem(ctx context.Context, item Item) error
+
+	// WriteValue receives the result of a single-value query.
+	//
+	// The result is an int64 for count, a number or string for min and max, or
+	// an Item for first, last, minBy and maxBy.
+	//
+	// When there are no records, count returns zero and the other single-value
+	// queries return nil.
+	WriteValue(ctx context.Context, value any) error
+}
 
 // ResultKind indicates whether a query produces a sequence of records or a
 // single value.
 type ResultKind = core.ResultKind
 
 // Source supplies records to a query.
-//
-// Read calls emit once for each record, in the order the records should be
-// processed. Each call must finish before the next begins.
-//
-// If emit returns an error, Read must stop immediately and return that error
-// unchanged. Read must not retain emit after returning.
-//
-// Once a record has been passed to emit, the source must not modify it or any
-// of its nested values.
-//
-// Read must return promptly when the context is cancelled. If reading can
-// block, the source must provide a way to interrupt the read.
-type Source = core.Source
+type Source interface {
+	// Read calls emit once for each record, in the order the records should be
+	// processed. Each call must finish before the next begins.
+	//
+	// If emit returns an error, Read must stop immediately and return that
+	// error unchanged. Read must not retain emit after returning.
+	//
+	// Once a record has been passed to emit, the source must not modify it or
+	// any of its nested values.
+	//
+	// Read must return promptly when the context is cancelled. If reading can
+	// block, the source must provide a way to interrupt it.
+	Read(ctx context.Context, emit func(Item) error) error
+}
 
 // Query represents a compiled query ready for execution.
 //

@@ -238,6 +238,16 @@ func (n *normalizer) object(value map[string]any, path []pathPart) (map[string]a
 // original value.
 func (n *normalizer) value(value any, path []pathPart) (any, bool, error) {
 	switch v := value.(type) {
+	case core.Item:
+		// Records nested inside another record are treated as ordinary objects.
+		// The parent must replace the Item with a map even when none of its
+		// fields need converting.
+		result, _, err := n.object(map[string]any(v), path)
+		if err != nil {
+			return nil, false, err
+		}
+		return result, true, nil
+
 	case map[string]any:
 		return n.object(v, path)
 

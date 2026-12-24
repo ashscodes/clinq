@@ -130,6 +130,110 @@ func TestNormalizeItemFailureBeforeEmit(t *testing.T) {
 	}
 }
 
+func TestNormalizeItemNestedItem(t *testing.T) {
+	input := clinq.Item{
+		"address": clinq.Item{
+			"city": "Manchester",
+		},
+		"profile": clinq.Item{
+			"age": int32(32),
+		},
+	}
+
+	got, err := clinq.NormalizeItem(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := clinq.Item{
+		"address": map[string]any{
+			"city": "Manchester",
+		},
+		"profile": map[string]any{
+			"age": int64(32),
+		},
+	}
+
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v, want %#v", got, want)
+	}
+
+	// Normalising a nested record must leave the original types intact.
+	profile, ok := input["profile"].(clinq.Item)
+	if !ok || profile["age"] != int32(32) {
+		t.Fatalf("original record changed: %#v", input)
+	}
+}
+
+func TestNormalizeItemNestedItemCycle(t *testing.T) {
+	input := clinq.Item{}
+	input["self"] = input
+
+	got, err := clinq.NormalizeItem(input)
+	if err == nil {
+		t.Fatal("expected a circular reference error")
+	}
+
+	if got != nil || !strings.Contains(err.Error(), "self") {
+		t.Fatalf("got %#v, error %v", got, err)
+	}
+}
+
+func TestNormalizeItemNestedItemInArray(t *testing.T) {
+	input := clinq.Item{
+		"users": []any{
+			clinq.Item{"age": 32},
+			clinq.Item{"age": 21},
+		},
+	}
+
+	got, err := clinq.NormalizeItem(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := clinq.Item{
+		"users": []any{
+			map[string]any{"age": int64(32)},
+			map[string]any{"age": int64(21)},
+		},
+	}
+
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v, want %#v", got, want)
+	}
+}
+
+func TestNormalizeItemUnsupportedNumericTypes(t *testing.T) {
+	type Age int
+	type Price float64
+
+	tests := []struct {
+		name  string
+		value any
+	}{
+		{"defined integer", Age(32)},
+		{"defined float", Price(19.99)},
+		{"uintptr", uintptr(42)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := clinq.NormalizeItem(clinq.Item{
+				"value": tt.value,
+			})
+
+			if err == nil {
+				t.Fatal("expected unsupported numeric type error")
+			}
+
+			if got != nil || !strings.Contains(err.Error(), "value") {
+				t.Fatalf("got %#v, error %v", got, err)
+			}
+		})
+	}
+}
+
 // normalizationFixture creates records with the same shape but differing
 // numbers of integer leaves that require conversion.
 func normalizationFixture(changedLeaves int) clinq.Item {
