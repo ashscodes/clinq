@@ -45,6 +45,9 @@ func (o blockingOutput) WriteValue(context.Context, any) error {
 	return nil
 }
 
+// blockingWriter signals when Write starts and waits for Close to release
+// it. This lets the test cancel during a write without guessing how long to
+// wait.
 type blockingWriter struct {
 	closed    chan struct{}
 	closeOnce sync.Once
@@ -182,8 +185,9 @@ func TestInterruptibleOutputPreservesCommandCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	// Simulate a command cancellation that has not yet reached the execution
-	// context.
+	// WithoutCancel keeps the execution context active even after the
+	// command closes the writer. This reproduces the gap before cancellation
+	// reaches the executor without relying on timing.
 	executionCtx := context.WithoutCancel(ctx)
 
 	writerErr := errors.New("underlying write failure")
@@ -278,6 +282,8 @@ func benchmarkWriteItem(
 	b.ReportAllocs()
 	b.ResetTimer()
 
+	// The CLI sets up cancellation once per query. Reuse the same watcher
+	// across all the records in this benchmark.
 	var stopOutputCancellation func()
 	if wrap {
 		stopOutputCancellation = watchOutputCancellation(ctx, writer)

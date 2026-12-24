@@ -13,14 +13,17 @@ import (
 	"github.com/ashscodes/clinq/internal/core"
 )
 
-// decodeJSONLine decodes and normalises a single JSON Lines record. The line
-// must contain exactly one JSON object, optionally surrounded by whitespace.
-// Additional values and invalid trailing data are rejected.
+// decodeJSONLine reads a single JSON object from a line of input and converts
+// it into a [core.Item].
+//
+// Whitespace is allowed before and after the object. Additional objects, values
+// or invalid trailing characters are rejected.
 func decodeJSONLine(line []byte) (core.Item, error) {
 	decoder := stdjson.NewDecoder(bytes.NewReader(line))
 
-	// Preserve the original numeric text until it can be converted to
-	// an int64 or float64 during normalisation.
+	// Keep numbers in their original text form until we can determine whether
+	// they should become int64 or float64 values. Converting everything to
+	// float64 immediately could lose precision.
 	decoder.UseNumber()
 
 	var value any
@@ -29,8 +32,9 @@ func decodeJSONLine(line []byte) (core.Item, error) {
 		return nil, err
 	}
 
-	// A second decode must reach the end of the line. Any additional
-	// value or malformed data makes the record invalid.
+	// Decoding one object successfully does not guarantee that the rest of the
+	// line is empty. A second decode must reach the end of the line without
+	// finding another value or invalid data.
 	var extra any
 	err = decoder.Decode(&extra)
 	if err == nil {
@@ -54,12 +58,14 @@ func isBlankJSONLine(line []byte) bool {
 	return true
 }
 
-// readLines reads JSON Lines input and emits one record for each non-blank
-// line. The final record does not require a trailing newline.
+// readLines reads one JSON object from each non-blank line and passes it to
+// emit.
 //
-// Physical line numbers and record numbers are tracked separately so that
-// errors identify the correct location, including when blank lines have been
-// skipped.
+// Blank lines are skipped, and the final record does not need to end with a
+// newline.
+//
+// Line numbers and record numbers are tracked separately. For example, if the
+// first two lines are blank, the first record appears on line three.
 //
 // Reading stops if decoding fails, the context is cancelled or emit returns an
 // error.
@@ -77,15 +83,19 @@ func readLines(
 			return err
 		}
 
-		// ReadBytes allows records to exceed the default token size limit
-		// imposed by bufio.Scanner.
+		// A single JSON record can be larger than the default line size
+		// supported by bufio.Scanner. ReadBytes allows longer records without
+		// requiring a fixed maximum line size.
 		line, readErr := reader.ReadBytes('\n')
 
 		// A final record may arrive alongside EOF without a trailing newline.
 		// Only a standalone EOF indicates successful completion.
 		finalLine := readErr == io.EOF
 		if readErr != nil && !finalLine {
-			return fmt.Errorf("read JSON Lines at line %d: %w", lineNumber, readErr)
+			return &core.InputError{
+				Err:  fmt.Errorf("read JSON Lines at line %d: %w", lineNumber, readErr),
+				Line: lineNumber,
+			}
 		}
 
 		if len(line) == 0 {
@@ -114,7 +124,11 @@ func readLines(
 
 		item, err := decodeJSONLine(line)
 		if err != nil {
-			return fmt.Errorf("JSON Lines record %d, line %d: %w", record+1, currentLine, err)
+			return &core.InputError{
+				Err:    fmt.Errorf("JSON Lines record %d, line %d: %w", record+1, currentLine, err),
+				Record: record + 1,
+				Line:   currentLine,
+			}
 		}
 
 		err = ctx.Err()

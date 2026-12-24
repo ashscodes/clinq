@@ -1,8 +1,11 @@
-// Package json provides input and output adapters for JSON and JSON Lines
-// (JSONL).
+// Package json implements reading and writing JSON arrays and JSON Lines
+// (JSONL) for clinq.
 //
-// It reads and writes records individually, allowing queries to process large
-// datasets without loading the entire input into memory.
+// Records are read and written individually, allowing queries to process large
+// inputs without the adapter having to load the entire dataset into memory.
+//
+// The implementation is shared by the command-line application and the public
+// JSON adapter.
 package json
 
 import (
@@ -19,7 +22,9 @@ import (
 type InputFormat uint8
 
 const (
-	// Auto detects the input format from the first non-whitespace byte.
+	// Auto determines the input format from the first character after any
+	// leading whitespace. An opening square bracket indicates a JSON array and
+	// an opening brace indicates JSON Lines.
 	Auto InputFormat = iota
 
 	// Array reads records from a JSON array of objects.
@@ -36,14 +41,18 @@ type source struct {
 	reader io.Reader
 }
 
-// Read decodes records in order and passes each one to emit. Reading stops when
-// the input is exhausted, an error occurs, the context is cancelled or emit
-// returns an error.
+// Read reads records from the input and passes each one to emit in the order it
+// appears.
 //
-// When automatic detection is enabled, empty input and input containing only
-// whitespace produce no records.
+// When [Auto] is selected, Read determines the input format before processing
+// the first record. Empty input and input containing only whitespace produce no
+// records.
 //
-// Errors returned by emit are passed back to the caller unchanged.
+// Reading stops when the input ends, an error occurs or the context is
+// cancelled.
+//
+// If emit returns an error, Read stops immediately and returns that error
+// unchanged.
 func (s *source) Read(ctx context.Context, emit func(core.Item) error) error {
 	if s == nil {
 		return errors.New("JSON source is nil")
@@ -53,7 +62,7 @@ func (s *source) Read(ctx context.Context, emit func(core.Item) error) error {
 		return errors.New("context is nil")
 	}
 
-	if s.reader == nil {
+	if core.IsNilEndpoint(s.reader) {
 		return errors.New("JSON reader is nil")
 	}
 
@@ -98,10 +107,13 @@ func (s *source) Read(ctx context.Context, emit func(core.Item) error) error {
 			format = Lines
 
 		default:
-			return fmt.Errorf(
-				"JSON input starts with unexpected byte %#x at line %d",
-				first,
-				detectedLine)
+			return &core.InputError{
+				Err: fmt.Errorf(
+					"JSON input starts with unexpected byte %#x at line %d",
+					first,
+					detectedLine),
+				Line: detectedLine,
+			}
 		}
 	}
 
@@ -117,12 +129,14 @@ func (s *source) Read(ctx context.Context, emit func(core.Item) error) error {
 	}
 }
 
-// NewSource creates a source that reads JSON records from reader using the
-// supplied input format.
+// NewSource creates a [core.Source] that reads JSON records from reader using
+// the supplied format.
 //
-// The caller retains ownership of the reader and is responsible for closing it
-// when necessary. If reading can block, the caller must arrange to interrupt
-// pending reads when the context is cancelled.
+// The reader and format are checked when Read is called. Creating the source
+// does not read any input.
+//
+// The caller is responsible for closing the reader when necessary and
+// interrupting blocked reads if the context is cancelled.
 func NewSource(reader io.Reader, format InputFormat) core.Source {
 	return &source{
 		format: format,
@@ -131,7 +145,10 @@ func NewSource(reader io.Reader, format InputFormat) core.Source {
 }
 
 // firstSignificantByte skips leading JSON whitespace and returns the first
-// remaining byte and its one-based line number without consuming that byte.
+// remaining byte and its line number, starting at one.
+//
+// The byte is left in the reader so that the JSON decoder can process it as
+// part of the input.
 //
 // The boolean reports whether a non-whitespace byte was found.
 func firstSignificantByte(ctx context.Context, reader *bufio.Reader) (byte, int64, bool, error) {

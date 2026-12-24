@@ -34,6 +34,8 @@ func (r *arrayLookaheadReader) Read(data []byte) (int, error) {
 	return 0, r.sentinel
 }
 
+// chunkedErrorReader reports its error only once, either with the last bytes
+// or on the next read. A decoder that misses it will see only EOF.
 type chunkedErrorReader struct {
 	data                  []byte
 	offset                int
@@ -86,6 +88,8 @@ func (r *dataAndErrorReader) Read(data []byte) (int, error) {
 	return n, r.err
 }
 
+// sourceGateReader supplies the first part of the input, then signals when the
+// decoder asks for more. The test controls when the rest becomes available.
 type sourceGateReader struct {
 	initial         []byte
 	initialOffset   int
@@ -280,6 +284,9 @@ func FuzzJSONSource(f *testing.F) {
 
 func TestArrayPreservesFinalReaderErrorsAcrossChunkedReads(t *testing.T) {
 	readerErr := errors.New("underlying reader failure")
+	// Make the record larger than the biggest chunk so every case needs
+	// several reads. The complete record should arrive even when the last read
+	// also reports an error.
 	value := strings.Repeat("x", 9000)
 	data := []byte(`[{"id":"` + value + `"}]`)
 	want := []core.Item{{"id": value}}
@@ -365,6 +372,9 @@ func TestArrayPreservesFinalReaderErrorsAcrossChunkedReads(t *testing.T) {
 }
 
 func TestArrayReadChecksCancellationBeforeLookahead(t *testing.T) {
+	// The first read ends just after the object. Checking for another array
+	// element would require a second read, which could block after
+	// cancellation.
 	sentinel := errors.New("unexpected second read")
 	reader := &arrayLookaheadReader{sentinel: sentinel}
 
@@ -547,6 +557,9 @@ func TestSourceCancellationReleasesGatedRead(t *testing.T) {
 				t.Fatalf("source did not wait for input: %v", ctx.Err())
 			}
 
+			// Cancelling the context alone cannot unblock this reader. Release
+			// it so the source can observe cancellation before passing on
+			// another record.
 			cancel()
 			openGate()
 
@@ -647,6 +660,8 @@ func TestSourceEquivalentFormats(t *testing.T) {
 func TestSourceKeepsPreviouslyEmittedNestedRecords(t *testing.T) {
 	input := `[{"id":1,"nested":{"values":[{"n":2}]}},{"id":3,"nested":{"values":[{"n":4}]}}]`
 
+	// Keep the first record without copying it. Reusing its nested maps or
+	// slices for the second record would change what the caller sees.
 	var first core.Item
 	emitted := 0
 	err := NewSource(strings.NewReader(input), Array).Read(
@@ -711,6 +726,8 @@ func TestSourceLineNumbersIncludeDetectionWhitespace(t *testing.T) {
 }
 
 func TestSourcePreservesJoinedEOFReaderErrors(t *testing.T) {
+	// An error can include both EOF and a reader failure. Treating every match
+	// for EOF as success would hide that failure.
 	readerErr := errors.New("underlying reader failure")
 
 	tests := []struct {
@@ -1046,6 +1063,9 @@ func TestSourceStreamsFirstRecordBeforeRemainder(t *testing.T) {
 				}
 			}()
 
+			// The first record must arrive while the rest of the input is
+			// still blocked. Waiting for the full input would cause this check
+			// to time out.
 			select {
 			case got := <-emitted:
 				want := core.Item{"id": int64(1)}

@@ -4,8 +4,11 @@ package main
 
 import "io"
 
-// newInterruptibleStdout prepares standard output for interruptible writes.
-// The returned boolean indicates whether the caller owns the stream.
+// newInterruptibleStdout creates a private copy of standard output that the
+// command can close to interrupt a blocked write.
+//
+// On success, the returned boolean is true because the command owns the
+// duplicate.
 func newInterruptibleStdout() (io.WriteCloser, bool, error) {
 	const stdoutFD = 1
 

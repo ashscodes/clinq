@@ -1,31 +1,25 @@
-// Package clinq provides a LINQ-inspired query engine for processing streams of
-// structured records.
+// Package clinq compiles and runs LINQ-inspired queries over structured records.
 //
-// Queries can filter records, select fields and limit results using a chain of
-// operations.
+// Use [Compile] once and call [Query.Run] with a fresh [Source] and [Output]
+// for each run. The [JSON adapter] provides both for JSON arrays and JSON
+// Lines. You can also implement either interface yourself.
 //
-// A query is compiled once and can be executed multiple times against different
-// sources and outputs.
+// Most stages process one record at a time. Sorting holds all incoming records
+// in memory. If you only need the record with the smallest or largest key,
+// minBy or maxBy keeps just the best match.
 //
-// For example, the following query selects the names of the first ten active
-// users aged 18 or over.
-//
-//	q, err := clinq.Compile("where(active && age >= 18).select(name).take(10)")
-//
-// Callers provide implementations of [Source] and [Output] to control
-// how records are read and results are written.
+// [JSON adapter]: https://pkg.go.dev/github.com/ashscodes/clinq/adapter/json
 package clinq
 
 import (
 	"context"
 	"errors"
-	"fmt"
 
 	"github.com/ashscodes/clinq/internal/compiler"
 	"github.com/ashscodes/clinq/internal/core"
 	"github.com/ashscodes/clinq/internal/executor"
 	"github.com/ashscodes/clinq/internal/lexer"
-	"github.com/ashscodes/clinq/internal/parser/pipeline"
+	"github.com/ashscodes/clinq/internal/parser"
 )
 
 const (
@@ -36,45 +30,69 @@ const (
 	Value = core.Value
 )
 
-// Item represents a single record containing named values. An Item must be
-// non-nil.
+// Item represents a single record, with field names as keys and their
+// corresponding values. An Item must not be nil.
+//
+// For example, a person might be represented as:
+//
+//	Item{"name": "Alice", "age": int64(32)}
 //
 // Supported values are nil, bool, valid UTF-8 strings, int64, finite float64,
-// non-nil map[string]any and non-nil []any. The same rules apply to values
-// inside nested objects and arrays.
+// non-nil map[string]any and non-nil []any. The same rules apply to nested
+// objects and arrays.
 //
-// Records and their nested values must be treated as read-only once supplied to
-// a query.
+// A nil value represents an explicit null. Looking up a missing field
+// returns an error.
+//
+// Use [NormalizeItem] to convert ordinary Go values such as int into supported
+// types before passing a record to a query.
+//
+// Once a record has been passed to a query, it and its nested values must
+// remain read-only.
 type Item = core.Item
 
 // Output receives the results of a query.
 //
-// The executor calls Begin before writing results. Record queries call
-// WriteItem for each record, while value queries call WriteValue exactly once
-// on success.
+// Begin is called before the query starts reading records. It tells the output
+// whether to expect a sequence of records or a single value.
 //
-// End is called only after successful processing.
+// Queries such as where(active).take(5) call WriteItem once for each matching
+// record.
 //
-// Methods are called sequentially within each execution. Records may be
-// retained but must remain read-only.
+// Queries such as count() and first() call WriteValue once on success. The
+// value is an int64 for count, a number or string for min and max, or an [Item]
+// for first, last, minBy and maxBy.
 //
-// Implementations that perform blocking operations must respond to context
-// cancellation. Earlier writes may remain visible if execution fails.
+// When there are no records, count returns zero and the other single-value
+// queries return nil.
+//
+// End is called after successful processing, once all workers have stopped.
+// Returning nil from End completes the query.
+//
+// Methods are called one at a time. Outputs may keep records after receiving
+// them but must not modify them.
+//
+// Operations that can block must respond to context cancellation. If a query
+// fails, earlier results may already have been written.
 type Output = core.Output
 
-// ResultKind identifies the form of output produced by a query.
+// ResultKind indicates whether a query produces a sequence of records or a
+// single value.
 type ResultKind = core.ResultKind
 
-// Source supplies records to a query in the order they are read.
+// Source supplies records to a query.
 //
-// Implementations must call emit sequentially and must not retain the callback
-// after Read returns. If emit returns an error, Read must stop immediately and
-// return that error unchanged.
+// Read calls emit once for each record, in the order the records should be
+// processed. Each call must finish before the next begins.
 //
-// Once emitted, records and their nested values must remain read-only.
+// If emit returns an error, Read must stop immediately and return that error
+// unchanged. Read must not retain emit after returning.
 //
-// Read must return promptly when the context is cancelled. Sources that perform
-// blocking I/O must arrange to interrupt pending reads.
+// Once a record has been passed to emit, the source must not modify it or any
+// of its nested values.
+//
+// Read must return promptly when the context is cancelled. If reading can
+// block, the source must provide a way to interrupt the read.
 type Source = core.Source
 
 // Query represents a compiled query ready for execution.
@@ -87,8 +105,9 @@ type Query struct {
 	plan *core.Plan
 }
 
-// ResultKind reports the form of output produced by the query. A nil or
-// uninitialised query returns the reserved zero kind.
+// ResultKind reports whether the query returns [Records] or a single [Value].
+//
+// It returns zero if the query is nil or has not been compiled.
 func (q *Query) ResultKind() ResultKind {
 	if q == nil || q.plan == nil {
 		return 0
@@ -98,19 +117,24 @@ func (q *Query) ResultKind() ResultKind {
 
 // Run executes the query, reading records from src and writing results to out.
 //
-// A query may finish before the entire source has been consumed. All execution
-// workers have exited when Run returns.
+// A query may finish without reading every record. For example, take(5) can
+// stop once five records have been received.
 //
-// Run returns an error if the query is nil or uninitialised, the context is
-// cancelled before successful completion, or an error occurs while reading,
-// evaluating or writing records.
+// All workers have stopped by the time Run returns.
 //
-// The caller retains ownership of any underlying readers and writers.
+// Run returns an error if the query is nil or uninitialised, or if reading,
+// processing or writing records fails. Cancellation also stops the query unless
+// the output has already completed successfully.
+//
+// Use [errors.As] to inspect a [Diagnostic] and [errors.Is] to check for
+// cancellation or an expired deadline.
+//
+// The caller remains responsible for closing any readers and writers.
 func (q *Query) Run(ctx context.Context, src Source, out Output) error {
 	if q == nil || q.plan == nil {
 		return errors.New("query is nil or uninitialized")
 	}
-	return executor.Run(ctx, q.plan, src, out)
+	return runDiagnostic(executor.Run(ctx, q.plan, src, out))
 }
 
 // Compile parses and validates a query and returns a reusable [Query].
@@ -120,22 +144,22 @@ func (q *Query) Run(ctx context.Context, src Source, out Output) error {
 //
 // Checks that depend on individual record values are deferred until execution.
 //
-// If compilation fails, the returned error identifies whether the failure
-// occurred during lexing, parsing or compilation.
+// On failure, Compile returns a nil query and a [Diagnostic] identifying
+// the phase and location of the error.
 func Compile(text string) (*Query, error) {
 	tokens, err := lexer.Lex(text)
 	if err != nil {
-		return nil, fmt.Errorf("lex: %w", err)
+		return nil, compileDiagnostic(PhaseLex, err)
 	}
 
-	tree, err := pipeline.Parse(tokens)
+	tree, err := parser.ParsePipeline(tokens)
 	if err != nil {
-		return nil, fmt.Errorf("parse: %w", err)
+		return nil, compileDiagnostic(PhaseParse, err)
 	}
 
 	plan, err := compiler.CompilePipeline(tree)
 	if err != nil {
-		return nil, fmt.Errorf("compile: %w", err)
+		return nil, compileDiagnostic(PhaseCompile, err)
 	}
 	return &Query{plan: plan}, nil
 }

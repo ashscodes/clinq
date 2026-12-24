@@ -19,10 +19,10 @@ import (
 type OutputFormat uint8
 
 const (
-	// JSON writes records as a single JSON array.
+	// JSON writes a sequence of records as a single JSON array.
 	JSON OutputFormat = iota
 
-	// JSONL writes each record as a separate line of JSON.
+	// JSONL writes each record on a separate line.
 	JSONL
 )
 
@@ -30,19 +30,22 @@ const (
 // the standard library's JSON decoder.
 const maxJSONOutputDepth = 10000
 
-// output writes records to an underlying writer using the configured output
-// format.
+// output writes query results to the supplied writer in the
+// configured JSON format.
 type output struct {
-	format    OutputFormat
-	kind      core.ResultKind
-	writer    io.Writer
-	wroteItem bool // Indicates whether a record has already been written.
+	format    OutputFormat    // Format used for record streams.
+	kind      core.ResultKind // Whether the query returns records or a single value.
+	writer    io.Writer       // Destination for the encoded results.
+	wroteItem bool            // Whether a record has already been written.
 }
 
-// Begin prepares the output for the specified result kind.
+// Begin checks the writer and output format before the query starts reading
+// records.
 //
-// JSON record streams start with an opening bracket. JSON Lines and
-// single-value results require no opening delimiter.
+// When writing a sequence of records as JSON, Begin writes the opening square
+// bracket.
+//
+// JSON Lines and single-value results require no opening bracket.
 func (o *output) Begin(ctx context.Context, kind core.ResultKind) error {
 	if o == nil {
 		return errors.New("JSON output is nil")
@@ -52,7 +55,7 @@ func (o *output) Begin(ctx context.Context, kind core.ResultKind) error {
 		return errors.New("context is nil")
 	}
 
-	if o.writer == nil {
+	if core.IsNilEndpoint(o.writer) {
 		return errors.New("JSON writer is nil")
 	}
 
@@ -102,7 +105,7 @@ func (o *output) End(ctx context.Context) error {
 		return errors.New("context is nil")
 	}
 
-	if o.writer == nil {
+	if core.IsNilEndpoint(o.writer) {
 		return errors.New("JSON writer is nil")
 	}
 
@@ -128,13 +131,17 @@ func (o *output) End(ctx context.Context) error {
 	}
 }
 
-// WriteItem encodes and writes a single record while preserving the distinction
-// between integer and floating-point values.
+// WriteItem encodes and writes one record without modifying the original record
+// or its nested values.
 //
-// The record is fully encoded before writing any separator, preventing encoding
-// errors from leaving a trailing comma in a JSON array.
+// JSON arrays use commas to separate records. The complete record is encoded
+// before writing its comma so that an encoding failure cannot leave a trailing
+// comma.
 //
-// The original record and its nested values remain unchanged.
+// JSON Lines records are followed by a newline.
+//
+// Integer and floating-point values retain their numeric types when read back
+// by clinq.
 func (o *output) WriteItem(ctx context.Context, item core.Item) error {
 	if o == nil {
 		return errors.New("JSON output is nil")
@@ -144,7 +151,7 @@ func (o *output) WriteItem(ctx context.Context, item core.Item) error {
 		return errors.New("context is nil")
 	}
 
-	if o.writer == nil {
+	if core.IsNilEndpoint(o.writer) {
 		return errors.New("JSON writer is nil")
 	}
 
@@ -182,6 +189,8 @@ func (o *output) WriteItem(ctx context.Context, item core.Item) error {
 				return err
 			}
 
+			// Writing the comma may have blocked. Check for cancellation again
+			// before attempting to write the record.
 			err = ctx.Err()
 			if err != nil {
 				return err
@@ -207,8 +216,11 @@ func (o *output) WriteItem(ctx context.Context, item core.Item) error {
 	return nil
 }
 
-// WriteValue encodes a single result as JSON followed by a newline. Both JSON
-// and JSON Lines use the same format for single-value results.
+// WriteValue writes a single query result as JSON followed by a newline.
+//
+// Both output formats use the same representation. For example, count() writes
+// a number and first() writes an object or null. Neither result is wrapped in
+// an array.
 func (o *output) WriteValue(ctx context.Context, value any) error {
 	if o == nil {
 		return errors.New("JSON output is nil")
@@ -218,7 +230,7 @@ func (o *output) WriteValue(ctx context.Context, value any) error {
 		return errors.New("context is nil")
 	}
 
-	if o.writer == nil {
+	if core.IsNilEndpoint(o.writer) {
 		return errors.New("JSON writer is nil")
 	}
 
@@ -244,11 +256,14 @@ func (o *output) WriteValue(ctx context.Context, value any) error {
 	return writeBytes(o.writer, append(data, '\n'))
 }
 
-// NewOutput creates an output that writes records to writer using the supplied
-// format.
+// NewOutput creates a [core.Output] that writes query results to writer using
+// the supplied format.
 //
-// The caller retains ownership of the writer and is responsible for flushing or
-// closing it when necessary.
+// The writer and format are checked when Begin is called. Creating the output
+// does not write any data.
+//
+// The caller is responsible for flushing or closing the writer when necessary
+// and interrupting blocked writes if the context is cancelled.
 func NewOutput(writer io.Writer, format OutputFormat) core.Output {
 	return &output{
 		format: format,
@@ -256,11 +271,13 @@ func NewOutput(writer io.Writer, format OutputFormat) core.Output {
 	}
 }
 
-// prepareJSONOutputMap prepares an object's fields for JSON encoding and checks
-// its nesting depth.
+// prepareJSONOutputMap checks an object's nesting depth and prepares its fields
+// for JSON encoding.
 //
-// The object is copied only when a field requires conversion. The boolean
-// reports whether a copy was created.
+// The original map is reused when no values need changing. Otherwise, a copy is
+// created when the first change is encountered.
+//
+// The boolean reports whether a copy was created.
 func prepareJSONOutputMap(value map[string]any, depth int) (map[string]any, bool, error) {
 	if value == nil {
 		return value, false, nil
@@ -297,13 +314,16 @@ func prepareJSONOutputMap(value map[string]any, depth int) (map[string]any, bool
 }
 
 // prepareJSONOutputValue prepares a value for JSON encoding and checks the
-// nesting depth of objects and arrays in a single traversal.
+// nesting depth of objects and arrays.
 //
-// Floating-point values that represent whole numbers are formatted so that
-// reading them back preserves their floating-point type.
+// The standard JSON encoder can write float64(42) as 42. Reading that value
+// back into clinq would produce an int64 instead of a float64. Preparing it as
+// 42.0 preserves its original type.
 //
-// Objects and arrays are copied only when a nested value requires conversion.
-// The boolean reports whether the value changed.
+// Nested objects and arrays are checked in a single pass. They are copied only
+// when one of their values needs to change.
+//
+// The boolean reports whether the original value was replaced.
 func prepareJSONOutputValue(original any, depth int) (any, bool, error) {
 	switch value := original.(type) {
 	case float64:
@@ -313,12 +333,15 @@ func prepareJSONOutputValue(original any, depth int) (any, bool, error) {
 
 		number := strconv.FormatFloat(value, 'g', -1, 64)
 
-		// A number without a decimal point or exponent would be interpreted as
-		// an integer when read back.
+		// A decimal point or exponent tells clinq to read the number back as a
+		// float64. Add a decimal point only when the formatted number contains
+		// neither.
 		if !strings.ContainsAny(number, ".eE") {
 			number += ".0"
 		}
 
+		// json.Number lets the encoder write the prepared number directly.
+		// Returning a string would surround it with quotation marks.
 		return stdjson.Number(number), true, nil
 
 	case core.Item:
@@ -374,9 +397,12 @@ func prepareJSONOutputValue(original any, depth int) (any, bool, error) {
 	}
 }
 
-// requiresJSONFloatPreparation reports whether a finite floating-point value
-// represents a whole number and requires special formatting to preserve its
-// type during JSON encoding.
+// requiresJSONFloatPreparation reports whether a floating-point value
+// represents a whole number that may be written as an integer by the JSON
+// encoder.
+//
+// Values such as 42.5 already contain a fractional part and can be encoded
+// directly.
 func requiresJSONFloatPreparation(value float64) bool {
 	// Leave non-finite values unchanged so that the JSON encoder reports the
 	// encoding error.
@@ -386,8 +412,10 @@ func requiresJSONFloatPreparation(value float64) bool {
 	return math.Trunc(value) == value
 }
 
-// writeBytes writes data to the supplied writer and returns io.ErrShortWrite if
-// fewer bytes are written than expected without an accompanying error.
+// writeBytes writes all of data to w.
+//
+// If the writer accepts only part of the data without reporting an error,
+// writeBytes returns [io.ErrShortWrite].
 func writeBytes(w io.Writer, data []byte) error {
 	n, err := w.Write(data)
 	if err != nil {

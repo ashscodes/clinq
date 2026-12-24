@@ -10,8 +10,11 @@ import (
 	"syscall"
 )
 
-// interruptibleStream wraps a duplicated Windows pipe handle so that pending
-// I/O can be interrupted without closing the original handle.
+// interruptibleStream wraps a private copy of a Windows pipe handle.
+//
+// A handle identifies an open operating system resource. Duplicating it allows
+// the command to close its own copy to interrupt a pending read or write while
+// leaving the original handle open.
 type interruptibleStream struct {
 	*os.File
 	closeErr  error
@@ -42,8 +45,9 @@ func duplicateWindowsPipeHandle(handle syscall.Handle, stream string) (*os.File,
 
 	var duplicate syscall.Handle
 
-	// Duplicate the handle within the current process, preserving its access
-	// rights and preventing inheritance by child processes.
+	// Give the duplicate the same access rights as the original. Prevent child
+	// processes from inheriting it, as another open handle could keep the pipe
+	// alive after the command closes it.
 	err = syscall.DuplicateHandle(
 		process,
 		handle,
@@ -57,6 +61,8 @@ func duplicateWindowsPipeHandle(handle syscall.Handle, stream string) (*os.File,
 		return nil, fmt.Errorf("duplicate %s handle: %w", stream, err)
 	}
 
+	// Wrap the Windows handle in an os.File so the rest of the command can use
+	// the standard Go reader and writer interfaces.
 	file := os.NewFile(uintptr(duplicate), "clinq "+stream)
 	if file == nil {
 		// Release the duplicated handle if it cannot be wrapped in an os.File.

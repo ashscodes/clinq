@@ -26,6 +26,8 @@ func TestWindowsInterruptsBlockedOutputWrite(t *testing.T) {
 		t.Fatalf("unexpected output prefix %q", prefix)
 	}
 
+	// Leave the rest of stdout unread and ask the child to cancel through a
+	// separate pipe.
 	_, err := stdin.Write([]byte{1})
 	if err != nil {
 		t.Fatalf("sending cancellation control: %v", err)
@@ -87,6 +89,8 @@ func TestWindowsOutputCloseKeepsOriginalPipeOpen(t *testing.T) {
 }
 
 func TestWindowsOutputHelper(t *testing.T) {
+	// Only the child process should run this code and exit with the CLI's
+	// status.
 	if os.Getenv(windowsOutputHelperEnv) != "1" {
 		return
 	}
@@ -94,6 +98,8 @@ func TestWindowsOutputHelper(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	go func() {
+		// The query reads from a string, leaving stdin free for the parent
+		// to send a single byte to cancel the command.
 		var control [1]byte
 		_, err := io.ReadFull(os.Stdin, control[:])
 		if err == nil {
@@ -125,6 +131,8 @@ func TestWindowsOutputWriteReportsBrokenPipe(t *testing.T) {
 		t.Fatalf("unexpected output prefix %q", prefix)
 	}
 
+	// Simulate a downstream command exiting early. The CLI should report a
+	// write failure even though nobody cancelled the query.
 	err := stdout.Close()
 	if err != nil {
 		t.Fatalf("closing output reader: %v", err)
@@ -153,6 +161,8 @@ func TestWindowsOutputWriteResumesWhenPipeIsDrained(t *testing.T) {
 	defer cancel()
 
 	prefix := readWindowsOutputPrefix(t, stdout)
+	// Drain the pipe before waiting for the child. It needs room to finish
+	// writing the record before it can exit.
 	remainder, err := io.ReadAll(stdout)
 	if err != nil {
 		t.Fatalf("reading output: %v", err)
@@ -176,6 +186,8 @@ func TestWindowsOutputWriteResumesWhenPipeIsDrained(t *testing.T) {
 	}
 }
 
+// readWindowsOutputPrefix reads just enough to show that output has started.
+// The 2 MiB record is too large for the rest to fit in the pipe.
 func readWindowsOutputPrefix(t *testing.T, stdout io.ReadCloser) []byte {
 	t.Helper()
 
@@ -205,6 +217,8 @@ func readWindowsOutputPrefix(t *testing.T, stdout io.ReadCloser) []byte {
 	return data
 }
 
+// startWindowsOutputHelper runs this test binary again with only the helper
+// enabled, giving it its own Windows stdin and stdout handles.
 func startWindowsOutputHelper(t *testing.T) (*exec.Cmd, io.WriteCloser, io.ReadCloser, *bytes.Buffer, context.CancelFunc) {
 	t.Helper()
 

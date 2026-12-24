@@ -8,13 +8,15 @@ import (
 	"github.com/ashscodes/clinq/internal/core"
 )
 
-// startFilter starts a worker that evaluates a predicate against each incoming
-// record and forwards records for which it returns true.
+// startFilter implements the where stage.
 //
-// The predicate must return a boolean. Evaluation errors and non-boolean
-// results stop the worker and are reported with the stage and record positions.
+// It evaluates a condition against each incoming record and forwards the record
+// unchanged when the condition is true.
 //
-// Matching records are forwarded unchanged and in their original order.
+// For example, where(age >= 18) forwards only records where age is at least 18.
+//
+// The condition must produce a boolean. Evaluation failures and unexpected
+// result types are reported with the stage and record number.
 func startFilter(
 	ctx context.Context,
 	workers *sync.WaitGroup,
@@ -71,12 +73,16 @@ func startFilter(
 		})
 }
 
-// startLimit starts a worker that forwards up to the specified number of
-// records in the order they are received.
+// startLimit implements the take stage.
 //
-// Once the limit is reached, the worker stops its upstream producer without
-// waiting for the remaining input. A limit of zero completes without receiving
-// any records.
+// It forwards up to the requested number of records in their original order,
+// then stops the preceding worker.
+//
+// For example, take(5) can finish after five records even when the source has
+// more records available.
+//
+// A limit of zero finishes without requesting any records from the preceding
+// worker.
 func startLimit(
 	ctx context.Context,
 	workers *sync.WaitGroup,
@@ -114,8 +120,12 @@ func startLimit(
 		})
 }
 
-// startOffset skips the requested number of records, then forwards the rest
-// unchanged and in their original order.
+// startOffset implements the skip stage.
+//
+// It discards the requested number of records before forwarding the remaining
+// records unchanged and in their original order.
+//
+// Errors encountered while skipping records are still reported.
 func startOffset(
 	ctx context.Context,
 	workers *sync.WaitGroup,
@@ -154,14 +164,16 @@ func startOffset(
 		})
 }
 
-// startProject starts a worker that creates a new record containing the
-// selected fields for each incoming record.
+// startProject implements the select stage.
 //
-// Each field is evaluated against the original input record. The projected
-// record is forwarded only after all fields have been evaluated successfully.
+// It creates a new record containing the requested fields. For example,
+// select(name, address.city) produces a record containing name and city.
 //
-// Nested objects and arrays may remain shared with the input record and must be
-// treated as read-only.
+// Every field is read from the same incoming record. The new record is
+// forwarded only after all fields have been read successfully.
+//
+// Nested objects and arrays may be shared with the original record and must
+// remain read-only.
 func startProject(
 	ctx context.Context,
 	workers *sync.WaitGroup,

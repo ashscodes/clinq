@@ -6,12 +6,14 @@ import (
 	"strings"
 )
 
-// CompareOrdered compares two numbers or two strings. Numbers are compared
-// without losing precision, and strings are compared lexicographically by their
-// UTF-8 bytes.
+// CompareOrdered compares two numbers or two strings.
 //
-// It returns -1 if left is smaller, 0 if the values are equal, and 1 if left is
-// greater.
+// Numbers are compared without losing precision. Strings are compared using
+// their UTF-8 bytes, with case-sensitive ordering. For example, "Apple" sorts
+// before "apple".
+//
+// CompareOrdered returns -1 if left is smaller, 0 if the values are equal and 1
+// if left is greater.
 func CompareOrdered(left, right any) (int, error) {
 	if isFiniteNumber(left) && isFiniteNumber(right) {
 		return compareFiniteNumbers(left, right), nil
@@ -38,8 +40,16 @@ func CompareOrdered(left, right any) (int, error) {
 	return CompareNumbers(left, right)
 }
 
-// CompareValidated compares two keys validated for the same sort. Both must be
-// strings or both must be finite numbers.
+// CompareValidated compares two sort keys that have already been checked using
+// [ValidateOrderKey].
+//
+// Both keys must be strings or both must be finite numbers.
+//
+// Sorting can compare the same keys many times. Validating them once before
+// sorting avoids repeating those checks during every comparison.
+//
+// Calling CompareValidated with unsupported or incompatible types may cause a
+// panic.
 func CompareValidated(left, right any) int {
 	if a, ok := left.(string); ok {
 		return strings.Compare(a, right.(string))
@@ -47,9 +57,12 @@ func CompareValidated(left, right any) int {
 	return compareFiniteNumbers(left, right)
 }
 
-// Equal reports whether two scalar values are equal. Integers and
-// floating-point numbers are compared numerically. Objects and arrays cannot be
-// compared for equality.
+// Equal reports whether two values are equal.
+//
+// Integers and floating-point numbers are compared numerically, so 42 and 42.0
+// are equal. Strings are case-sensitive, and null is equal only to null.
+//
+// Objects and arrays cannot be compared for equality.
 func Equal(left, right any) (any, error) {
 	equal, err := equalScalars(left, right)
 	if err != nil {
@@ -98,8 +111,13 @@ func LessEqual(left, right any) (any, error) {
 	return order <= 0, nil
 }
 
-// Negate reverses the sign of an int64 or float64 value. It returns an error if
-// the result would overflow or the input is not a finite number.
+// Negate reverses the sign of an int64 or float64 value.
+//
+// The smallest int64 value cannot be negated because its positive equivalent is
+// outside the int64 range.
+//
+// Negate returns an error if the result would overflow or the supplied value is
+// not a finite number.
 func Negate(value any) (any, error) {
 	switch v := value.(type) {
 	case float64:
@@ -141,9 +159,10 @@ func NotEqual(left, right any) (any, error) {
 	return !equal, nil
 }
 
-// ValidateOrdered checks whether a value can be used for ordering. Only
-// integers, finite floating-point numbers and valid UTF-8 strings are
-// supported.
+// ValidateOrdered checks whether a value can be used for sorting or finding a
+// minimum or maximum.
+//
+// Supported values are int64, finite float64 and valid UTF-8 strings.
 func ValidateOrdered(value any) error {
 	err := validateValue(value)
 	if err != nil {
@@ -158,8 +177,14 @@ func ValidateOrdered(value any) error {
 	}
 }
 
-// ValidateOrderKey checks one sort key against the first validated key. Pass
-// nil for first when validating the first record.
+// ValidateOrderKey checks that a sort key is supported and can be compared with
+// the other keys in the same sort.
+//
+// The first key determines whether the remaining keys must be numbers or
+// strings. Integers and floating-point numbers can be mixed, but numbers and
+// strings cannot.
+//
+// Pass nil for first when checking the first record.
 func ValidateOrderKey(key, first any) error {
 	err := ValidateOrdered(key)
 	if err != nil {

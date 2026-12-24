@@ -14,7 +14,6 @@ import (
 	"github.com/ashscodes/clinq/internal/eval"
 	"github.com/ashscodes/clinq/internal/lexer"
 	"github.com/ashscodes/clinq/internal/parser"
-	"github.com/ashscodes/clinq/internal/parser/expression"
 	"github.com/ashscodes/clinq/internal/token"
 )
 
@@ -29,7 +28,7 @@ func BenchmarkCompileExpression(b *testing.B) {
 		b.Fatal(err)
 	}
 
-	tree, err := expression.Parse(cursor)
+	tree, err := parser.ParseExpression(cursor)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -45,6 +44,7 @@ func BenchmarkCompileExpression(b *testing.B) {
 	}
 
 	b.ReportAllocs()
+	// Reuse the parsed tree so the timing covers compilation alone.
 	for b.Loop() {
 		CompileExpression(tree)
 	}
@@ -149,6 +149,8 @@ func BenchmarkEvaluateExpression(b *testing.B) {
 			}
 
 			b.ReportAllocs()
+			// Compile once outside the loop to measure the cost of checking
+			// one record each time.
 			for b.Loop() {
 				run(item)
 			}
@@ -266,6 +268,9 @@ func FuzzCompile(f *testing.F) {
 			"items": []any{int64(1)},
 		}
 
+		// Run the first function twice to catch changes between calls. A
+		// separately compiled function should give the same result on the
+		// same record.
 		first, firstEvalErr := firstRun(item)
 		second, secondEvalErr := firstRun(item)
 		third, thirdEvalErr := secondRun(item)
@@ -563,6 +568,8 @@ func TestCallErrorSpan(t *testing.T) {
 }
 
 func TestCallEvaluatesArgumentsBeforeCheckingTypes(t *testing.T) {
+	// The lookup for "missing" fails before contains gets a chance
+	// to reject the number passed as its first argument.
 	run, err := compileSource("contains(1, missing)")
 	if err != nil {
 		t.Fatal(err)
@@ -676,6 +683,9 @@ func TestCompileAdditionErrors(t *testing.T) {
 }
 
 func TestCompileCallArgumentOrder(t *testing.T) {
+	// Both fields are missing from the first record. Supplying just the
+	// first field moves the error to the second, showing that arguments are
+	// read from left to right.
 	run, err := compileSource("contains(first, second)")
 	if err != nil {
 		t.Fatal(err)
@@ -1494,6 +1504,8 @@ func TestCompileLogical(t *testing.T) {
 }
 
 func TestCompileLogicalChecksSkippedBranch(t *testing.T) {
+	// The right side would be skipped when running the query. The compiler
+	// still has to reject the integer that exceeds the int64 range.
 	_, err := compileSource("false && (9223372036854775808 + 1)")
 	if err == nil {
 		t.Fatal("expected a compile error in the right operand")
@@ -2082,7 +2094,7 @@ func TestCompiledFieldIsIndependent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	expr, err := expression.Parse(cursor)
+	expr, err := parser.ParseExpression(cursor)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2103,6 +2115,8 @@ func TestCompiledFieldIsIndependent(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Change the original tree after compilation. The function should still
+	// find Paris and report any lookup error at the original location.
 	field.Parts[0] = "other"
 	field.Range = token.Span{}
 
@@ -2148,7 +2162,7 @@ func TestCompiledOperatorSpanIsIndependent(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			expr, err := expression.Parse(cursor)
+			expr, err := parser.ParseExpression(cursor)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -2176,6 +2190,8 @@ func TestCompiledOperatorSpanIsIndependent(t *testing.T) {
 				t.Fatal(err)
 			}
 
+			// Clear the position in the tree to check that the compiled
+			// function kept its own copy for reporting errors.
 			operator.Span = token.Span{}
 
 			_, err = run(core.Item{})
@@ -2461,6 +2477,8 @@ func TestLogicalErrorSpan(t *testing.T) {
 }
 
 func TestNegationEvaluationOverflow(t *testing.T) {
+	// The inner minus makes the smallest valid int64. The outer minus runs
+	// later and would produce a value one above the maximum.
 	run, err := compileSource("-(-9223372036854775808)")
 	if err != nil {
 		t.Fatal(err)
@@ -2478,6 +2496,8 @@ func TestPrecisionErrorDoesNotExposeRecordValue(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Adding 0.5 requires a float64. This ID would lose precision, so the
+	// error should point to the plus sign without revealing the ID.
 	result, err := run(core.Item{"id": int64(9007199254740993)})
 	evalErr, ok := errors.AsType[*eval.Error](err)
 	if !ok {
@@ -2611,7 +2631,7 @@ func compileSource(source string) (core.EvalFunc, error) {
 		return nil, err
 	}
 
-	expr, err := expression.Parse(c)
+	expr, err := parser.ParseExpression(c)
 	if err != nil {
 		return nil, err
 	}

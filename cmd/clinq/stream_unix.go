@@ -10,19 +10,24 @@ import (
 	"syscall"
 )
 
-// interruptibleStream wraps a duplicated file descriptor so that pending I/O
-// can be interrupted.
+// interruptibleStream wraps a private copy of a Unix file descriptor.
 //
-// It retains the original blocking mode so that any changes made during setup
-// can be reversed when the stream is closed.
+// A file descriptor is an integer used by the operating system to identify an
+// open file, pipe or other stream.
+//
+// The command can close its copy to interrupt a pending operation without
+// closing the original standard stream.
+//
+// The original blocking mode is recorded so that any changes made during
+// preparation can be reversed when the stream is closed.
 type interruptibleStream struct {
 	*os.File
-	closeErr            error
-	closeOnce           sync.Once
-	name                string
-	originalFD          int
-	originalNonblocking bool
-	restoreMode         bool
+	closeErr            error     // Result of the first close operation.
+	closeOnce           sync.Once // Ensures cleanup runs only once.
+	name                string    // Stream name used in error messages.
+	originalFD          int       // Descriptor belonging to the original stream.
+	originalNonblocking bool      // Blocking mode before preparation.
+	restoreMode         bool      // Whether preparation changed that mode.
 }
 
 // Close closes the duplicated descriptor and restores the original blocking
@@ -43,11 +48,14 @@ func (s *interruptibleStream) Close() error {
 	return s.closeErr
 }
 
-// duplicateUnixStream duplicates a standard stream and enables
+// duplicateUnixStream creates a private copy of a standard stream and enables
 // non-blocking I/O where necessary.
 //
-// The caller owns the returned stream and must close it to release
-// the duplicated descriptor and restore the original blocking mode.
+// Non-blocking mode allows Go to wait for supported streams to become ready
+// while still allowing a close operation to interrupt that wait.
+//
+// The caller owns the returned stream and must close it to release the
+// duplicate and restore the original blocking mode.
 func duplicateUnixStream(originalFD int, name string) (*interruptibleStream, error) {
 	var stat syscall.Stat_t
 	err := syscall.Fstat(originalFD, &stat)
@@ -62,8 +70,9 @@ func duplicateUnixStream(originalFD int, name string) (*interruptibleStream, err
 		return nil, fmt.Errorf("duplicate %s: %w", name, err)
 	}
 
-	// Enable non-blocking I/O for stream types that may need to be interrupted
-	// while waiting for data or available buffer space.
+	// Pipes, sockets and character devices can block while waiting for input or
+	// available output space. These include common shell pipelines and
+	// terminals.
 	kind := stat.Mode & syscall.S_IFMT
 	needsNonblocking := kind == syscall.S_IFIFO ||
 		kind == syscall.S_IFSOCK ||
@@ -85,8 +94,12 @@ func duplicateUnixStream(originalFD int, name string) (*interruptibleStream, err
 			restoreBlockingMode(originalFD, name, originalNonblocking, restoreMode))
 	}
 
-	// Duplicated descriptors share file status flags with the original.
-	// Preserve the existing blocking mode so that it can be restored.
+	// Although the descriptors can be closed independently, they share the same
+	// file status flags. Changing the blocking mode of our copy also changes
+	// the original stream.
+	//
+	// Remember its previous mode so that other users of the stream are
+	// unaffected once the command finishes.
 	if needsNonblocking {
 		flags, _, errno := syscall.Syscall(
 			syscall.SYS_FCNTL,
@@ -112,8 +125,9 @@ func duplicateUnixStream(originalFD int, name string) (*interruptibleStream, err
 		}
 	}
 
-	// Configure non-blocking mode before wrapping the descriptor so that Go can
-	// register supported streams with its I/O poller.
+	// Set non-blocking mode before creating the os.File. This allows Go's I/O
+	// poller to manage the wait for data or available space on supported
+	// streams and interrupt that wait when the file closes.
 	file := os.NewFile(uintptr(fd), "clinq "+name)
 	if file == nil {
 		return nil, errors.Join(fmt.Errorf("wrap duplicated %s", name), cleanupFD())

@@ -10,15 +10,26 @@ import (
 	"github.com/ashscodes/clinq/internal/token"
 )
 
-// CompilePipeline converts a parsed pipeline into a reusable execution plan,
-// preserving the original order of its stages.
+// CompilePipeline converts a parsed [ast.Pipeline] into a reusable [core.Plan],
+// preserving the order of its stages.
 //
-// Each stage and its arguments are validated during compilation. Checks that
-// depend on individual record values are deferred until execution.
+// For example, the query:
+//
+//	where(age >= 18).select(name).take(5).count()
+//
+// produces three steps and a terminal operation:
+//
+//	Filter   → Keep records where age is at least 18.
+//	Project  → Keep only the name field.
+//	Limit    → Forward up to five records.
+//	Count    → Return the number of records received.
+//
+// Stage names and arguments are checked during compilation. Checks that depend
+// on individual records take place during execution.
 //
 // The pipeline must come from the parser. Manually constructed or modified
-// trees are not validated and may cause a panic. Callers must not modify the
-// tree during compilation.
+// trees may cause a panic. The tree must not be modified while it is being
+// compiled.
 func CompilePipeline(tree *ast.Pipeline) (*core.Plan, error) {
 	if tree == nil || len(tree.Stages) == 0 {
 		return nil, errors.New("pipeline must contain at least one stage")
@@ -27,6 +38,8 @@ func CompilePipeline(tree *ast.Pipeline) (*core.Plan, error) {
 	steps := make([]core.Step, 0, len(tree.Stages))
 
 	for i, stage := range tree.Stages {
+		// A terminal operation produces a single result. No further stages can
+		// follow it because there is no longer a stream of records to process.
 		kind, hasTerminal := terminalKind(stage.Name.Lexeme)
 		if hasTerminal {
 			if i != len(tree.Stages)-1 {
@@ -41,6 +54,8 @@ func CompilePipeline(tree *ast.Pipeline) (*core.Plan, error) {
 			var key core.EvalFunc
 
 			switch kind {
+			// Minimum and maximum operations need an expression that determines
+			// which value to compare for each record.
 			case core.Max, core.MaxBy, core.Min, core.MinBy:
 				if len(stage.Args) != 1 {
 					return nil, &Error{
@@ -85,8 +100,12 @@ func CompilePipeline(tree *ast.Pipeline) (*core.Plan, error) {
 	return core.NewPlan(steps), nil
 }
 
-// compileCountStep compiles a non-negative integer literal for take or skip.
-// The count must fit within int64; calculated expressions are not accepted.
+// compileCountStep reads the number of records that take or skip should use.
+//
+// The argument must be a non-negative integer literal that fits in an int64.
+// For example, take(5) is valid, while take(age) and take(2 + 3) are rejected.
+//
+// The number is determined once during compilation.
 func compileCountStep(stage ast.Stage, kind core.StepKind) (core.Step, error) {
 	name := stage.Name.Lexeme
 
@@ -139,8 +158,13 @@ func compileCountStep(stage ast.Stage, kind core.StepKind) (core.Step, error) {
 	}, nil
 }
 
-// compileOrder compiles the expression used to determine the order of records.
-// Both ascending and descending ordering require exactly one expression.
+// compileOrder prepares an orderBy or orderByDescending stage.
+//
+// The stage requires one expression that produces a value used to sort each
+// record. This value is known as the sort key.
+//
+// For example, orderBy(age) uses the age field as its sort key, while
+// orderBy(price * quantity) uses the calculated total.
 func compileOrder(stage ast.Stage, kind core.StepKind) (core.Step, error) {
 	if len(stage.Args) != 1 {
 		return core.Step{}, &Error{
@@ -161,11 +185,14 @@ func compileOrder(stage ast.Stage, kind core.StepKind) (core.Step, error) {
 	}, nil
 }
 
-// compileSelect compiles one or more field paths into projections. The final
-// part of each field path determines its output name.
+// compileSelect prepares the fields to include in each output record. Each
+// selected field becomes a [core.Projection].
 //
-// For example, address.city produces an output field named city. Duplicate
-// output names are rejected during compilation.
+// The final part of a field path determines its output name. For example,
+// select(address.city) produces a field named city.
+//
+// Duplicate output names are rejected. For example,
+// select(home.city, work.city) would produce two fields named city.
 func compileSelect(stage ast.Stage) (core.Step, error) {
 	if len(stage.Args) == 0 {
 		return core.Step{}, &Error{
@@ -174,6 +201,8 @@ func compileSelect(stage ast.Stage) (core.Step, error) {
 		}
 	}
 
+	// Track output names rather than complete field paths because different
+	// paths can produce the same output name.
 	names := make(map[string]struct{}, len(stage.Args))
 	projections := make([]core.Projection, 0, len(stage.Args))
 
@@ -217,11 +246,11 @@ func compileSelect(stage ast.Stage) (core.Step, error) {
 	}, nil
 }
 
-// compileStage identifies a pipeline stage by name and delegates compilation to
-// the appropriate function.
+// compileStage identifies a stage by name and calls the function responsible
+// for compiling it into a [core.Step].
 //
-// It distinguishes between recognised stages that are not yet supported and
-// unknown stage names.
+// Terminal operations are handled separately by [CompilePipeline]. An unknown
+// stage name returns a compilation error.
 func compileStage(stage ast.Stage) (core.Step, error) {
 	switch stage.Name.Lexeme {
 	case "select":
@@ -250,11 +279,14 @@ func compileStage(stage ast.Stage) (core.Step, error) {
 	}
 }
 
-// compileWhere compiles a single expression into a predicate used to filter
-// records.
+// compileWhere prepares the condition used to decide whether each record should
+// be kept.
 //
-// The executor checks that the predicate returns a boolean when it evaluates
-// each record.
+// For example, where(age >= 18) keeps records for which the expression
+// age >= 18 returns true.
+//
+// The condition is compiled once. The executor checks that it produces a
+// boolean when each record is processed.
 func compileWhere(stage ast.Stage) (core.Step, error) {
 	if len(stage.Args) != 1 {
 		return core.Step{}, &Error{
@@ -275,10 +307,14 @@ func compileWhere(stage ast.Stage) (core.Step, error) {
 	}, nil
 }
 
-// contextualizeStageError adds the stage name and index to a compilation error
-// while preserving the location of the expression that caused it.
+// contextualizeStageError adds the stage name and position to a compilation
+// error.
 //
-// Existing compiler errors are copied to avoid modifying the original.
+// For example, an invalid function inside the second stage of a query can be
+// reported with both the stage number and the location of the function.
+//
+// Existing compiler errors are copied so that the original error remains
+// unchanged.
 func contextualizeStageError(err error, stage ast.Stage, index int) *Error {
 	compileErr, ok := errors.AsType[*Error](err)
 	if ok {
@@ -296,7 +332,8 @@ func contextualizeStageError(err error, stage ast.Stage, index int) *Error {
 	}
 }
 
-// terminalKind identifies a supported terminal operation by name.
+// terminalKind returns the [core.TerminalKind] associated with a stage name and
+// reports whether it is a terminal operation.
 func terminalKind(name string) (core.TerminalKind, bool) {
 	switch name {
 	case "count":
@@ -325,8 +362,13 @@ func terminalKind(name string) (core.TerminalKind, bool) {
 	}
 }
 
-// unwrapGroups removes surrounding parentheses from an expression so that its
-// underlying type can be checked during compilation.
+// unwrapGroups looks through surrounding parentheses to find the expression
+// inside them.
+//
+// For example, take((5)) should be checked using the same integer literal rules
+// as take(5).
+//
+// The original syntax tree remains unchanged.
 func unwrapGroups(expr ast.Expr) ast.Expr {
 	for {
 		group, ok := expr.(*ast.Group)

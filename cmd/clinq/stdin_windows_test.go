@@ -13,6 +13,8 @@ import (
 	"time"
 )
 
+// secondReadSignal tells the test when the CLI asks for more data. It
+// signals just before the underlying read begins.
 type secondReadSignal struct {
 	io.ReadCloser
 	readCount  int
@@ -76,6 +78,8 @@ func TestInterruptibleStdinCloseInterruptsBlockedRead(t *testing.T) {
 	readReturned := false
 	closeReturned := false
 
+	// Read and Close can finish in either order. Keep the writer open so the
+	// read cannot finish just because it reached the end of the pipe.
 	for !readReturned || !closeReturned {
 		select {
 		case readErr = <-readDone:
@@ -164,6 +168,8 @@ func TestWindowsCallerCancellationInterruptsIdleFullScan(t *testing.T) {
 	defer reader.Close()
 	defer writer.Close()
 
+	// Temporarily point the real stdin at our pipe so the CLI prepares it as
+	// it would in a child process. This changes process-wide state.
 	originalStdin := os.Stdin
 	os.Stdin = reader
 
@@ -253,6 +259,8 @@ func TestWindowsCallerCancellationInterruptsIdleFullScan(t *testing.T) {
 		t.Fatalf("waiting for first output: %v", ctx.Err())
 	}
 
+	// The CLI may still be finishing the first write. Wait until it asks
+	// for more input before cancelling the scan.
 	select {
 	case <-signaledStdin.secondRead:
 

@@ -8,14 +8,16 @@ import (
 	"github.com/ashscodes/clinq/internal/core"
 )
 
-// startSource starts a worker that reads records from the supplied source and
-// forwards them to the execution pipeline in order.
+// startSource starts the first worker in a query pipeline.
 //
-// Nil records are rejected, and errors returned by the source are wrapped as
-// input errors while preserving their underlying cause.
+// Each record supplied by the source is passed to the next stage in the order
+// it was received.
 //
-// The source must respond to cancellation so that reading can stop when
-// downstream stages no longer require additional records.
+// A nil record is rejected. Errors returned by the source are reported as input
+// failures, preserving the original cause.
+//
+// The source must respond to cancellation so that it can stop reading when
+// later stages have received enough records.
 func startSource(ctx context.Context, workers *sync.WaitGroup, src core.Source) stream {
 	return startWorker(ctx,
 		workers,

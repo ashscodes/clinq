@@ -28,6 +28,8 @@ func FuzzLexer(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, source string) {
+		// Reading the same query twice should produce the same tokens
+		// or the same error, even when the input contains invalid bytes.
 		first, firstErr := Lex(source)
 		second, secondErr := Lex(source)
 
@@ -75,6 +77,8 @@ func FuzzLexer(f *testing.F) {
 			t.Fatal("successful lex returned no EOF")
 		}
 
+		// Whitespace can leave gaps between tokens, but their ranges
+		// must never overlap. Each range must recover the original text.
 		previousEnd := 0
 		for i, tok := range first {
 			start := tok.Span.Start.Offset
@@ -88,6 +92,8 @@ func FuzzLexer(f *testing.F) {
 				t.Fatalf("token %d lexeme %q does not match source", i, tok.Lexeme)
 			}
 
+			// EOF marks a position just past the last byte, so it is
+			// the only token that covers no text.
 			if tok.Kind == token.EOF {
 				if i != len(first)-1 ||
 					start != len(source) ||
@@ -107,6 +113,8 @@ func FuzzLexer(f *testing.F) {
 }
 
 func TestLexBasicBoundaries(t *testing.T) {
+	// In a>b the lexer looks at b to check whether > starts a >=
+	// operator. It must leave b available for the next token.
 	tests := []struct {
 		name       string
 		source     string
@@ -214,6 +222,8 @@ func TestLexClassifiesKeywords(t *testing.T) {
 }
 
 func TestLexErrorSpans(t *testing.T) {
+	// The end offset points just past the problem. In "a = b",
+	// the slice source[2:3] picks out only the invalid equals sign.
 	tests := []struct {
 		name   string
 		source string
@@ -494,6 +504,9 @@ func TestLexErrorSpans(t *testing.T) {
 }
 
 func TestLexLineEndingPositions(t *testing.T) {
+	// CR and LF each start a new line. Together, CRLF advances the
+	// byte offset by two but starts only one new line. The tab before
+	// d counts as one column regardless of how an editor displays it.
 	const source = "a\nb\rc\r\n\td"
 
 	want := []token.Token{
@@ -590,6 +603,8 @@ func TestLexLineEndingPositions(t *testing.T) {
 }
 
 func TestLexMalformedSecondUnicodeEscape(t *testing.T) {
+	// The first escape needs a partner. The invalid hex digit X is
+	// in the second escape, so the error starts at its backslash.
 	_, err := Lex(`"\uD83D\u12X4"`)
 
 	var lexErr *Error
@@ -629,6 +644,8 @@ func TestLexNumberForms(t *testing.T) {
 			wantLexeme: []string{"0", "12", "1.5", "1e3", "1.5E-2", ""},
 		},
 		{
+			// A decimal point needs a digit on each side. The lexer
+			// leaves the dot as a separate token in both examples.
 			name:   "dot stays punctuation without fraction digits",
 			source: ".5 1.",
 			wantKinds: []token.Kind{
@@ -641,12 +658,16 @@ func TestLexNumberForms(t *testing.T) {
 			wantLexeme: []string{".", "5", "1", ".", ""},
 		},
 		{
+			// The lexer checks how a number is written. The compiler
+			// checks whether its value fits in the target type.
 			name:       "large exponent",
 			source:     "1e999",
 			wantKinds:  []token.Kind{token.Number, token.EOF},
 			wantLexeme: []string{"1e999", ""},
 		},
 		{
+			// The leading minus is a separate token. The digits alone
+			// exceed MaxInt64, but together they represent MinInt64.
 			name:       "negative integer boundary",
 			source:     "-9223372036854775808",
 			wantKinds:  []token.Kind{token.Minus, token.Number, token.EOF},
@@ -1070,6 +1091,8 @@ func TestLexUnicodeEscapes(t *testing.T) {
 			source: `"\u00e9"`,
 		},
 		{
+			// These two escapes represent one character (😀). The high
+			// surrogate must come first, followed by the low surrogate.
 			name:   "surrogate pair",
 			source: `"\uD83D\uDE00"`,
 		},
@@ -1130,6 +1153,9 @@ func TestLexUnicodeEscapes(t *testing.T) {
 }
 
 func TestLexUnicodeStringPositions(t *testing.T) {
+	// Each string has two quotes and one rune between them, so both
+	// end at column 4. The replacement character takes three bytes
+	// in UTF-8 and the emoji takes four, giving different byte offsets.
 	tests := []struct {
 		name      string
 		source    string

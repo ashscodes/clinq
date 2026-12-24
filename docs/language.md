@@ -141,6 +141,8 @@ Clinq checks the right side of `&&` or `||` only when it needs that value to dec
 
 Whole numbers such as `42` use Go's `int64` type. Numbers with a decimal point or exponent, such as `42.0` or `1e3`, use `float64`.
 
+If you supply records from Go, [`clinq.NormalizeItem`](adapters.md#writing-a-source) can convert values such as `int` and `float32` before the query runs. The JSON adapter handles this automatically.
+
 - Integer arithmetic fails if the result falls outside the `int64` range.
 - Division always returns a floating-point number. The remainder operator (`%`) requires two integers.
 - Floating-point calculations can round. If arithmetic requires converting an integer to a float, clinq checks that the conversion keeps the exact value.

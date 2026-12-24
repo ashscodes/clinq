@@ -1,7 +1,18 @@
 // Package compiler converts parsed queries into reusable execution plans.
 //
-// It validates pipeline stages, resolves operators and built-in functions, and
-// compiles expressions into functions that evaluate individual records.
+// For example, the query:
+//
+//	where(age >= 18).select(name)
+//
+// is compiled into a filter that checks each record's age and a projection that
+// creates a record containing only the name field.
+//
+// Expressions are converted into Go functions that can be reused across
+// records. This allows the executor to process records without repeatedly
+// examining the original syntax tree.
+//
+// The compiler also checks stage names, function names, operators and arguments
+// before any input records are read.
 package compiler
 
 import (
@@ -20,13 +31,16 @@ import (
 )
 
 // Error describes a compilation failure and identifies where it occurred in the
-// original query. Pipeline errors also include the stage name and position.
+// original query.
+//
+// Errors within a pipeline also identify the affected stage and its position in
+// the query.
 type Error struct {
-	Cause      error
-	Message    string // Optional display message; an empty message uses Cause.
-	Span       token.Span
-	Stage      string // Stage name, empty for standalone expressions.
-	StageIndex int    // One-based stage index, zero when unavailable.
+	Cause      error      // Underlying reason compilation failed.
+	Message    string     // Optional message displayed in place of the cause.
+	Span       token.Span // Location of the problem in the original query.
+	Stage      string     // Stage name, empty for standalone expressions.
+	StageIndex int        // Stage position starting at one, or zero if unavailable.
 }
 
 // Error returns the error message with its line and column number, including
@@ -54,16 +68,22 @@ func (e *Error) Unwrap() error {
 	return e.Cause
 }
 
-// CompileExpression converts a parsed expression into a reusable function that
-// evaluates individual records.
+// CompileExpression converts a parsed [ast.Expr] into a reusable
+// [core.EvalFunc] that evaluates individual records.
 //
-// Operators, built-in functions and literal values are resolved during
-// compilation. Field lookups and operations that depend on record values are
-// performed during evaluation.
+// For example, when compiling age >= 18, the compiler determines which
+// comparison to perform and converts 18 into an int64.
 //
-// The expression must come from the depth-checked parser. Manually constructed
-// or modified trees are not validated and may cause a panic. Callers must not
-// modify the tree during compilation.
+// The returned function looks up the age field and performs the comparison each
+// time it receives a record.
+//
+// Operators, built-in functions and literal values are resolved once during
+// compilation. Checks that depend on individual record values take place during
+// evaluation.
+//
+// The expression must come from the parser, which checks its structure and
+// depth. Manually constructed or modified trees may cause a panic. The tree
+// must not be modified while it is being compiled.
 func CompileExpression(expr ast.Expr) (core.EvalFunc, error) {
 	switch node := expr.(type) {
 	case *ast.Binary:
@@ -78,6 +98,8 @@ func CompileExpression(expr ast.Expr) (core.EvalFunc, error) {
 		parts := slices.Clone(node.Parts)
 		span := node.Range
 
+		// Keep the field path and its location so that the same lookup can be
+		// performed on each record.
 		return func(item core.Item) (any, error) {
 			value, err := eval.Lookup(item, parts)
 			if err != nil {
@@ -87,6 +109,9 @@ func CompileExpression(expr ast.Expr) (core.EvalFunc, error) {
 		}, nil
 
 	case *ast.Group:
+		// The parser has already used the parentheses to determine how the
+		// expression is grouped. Only the expression inside them needs to be
+		// compiled.
 		return CompileExpression(node.Inner)
 
 	case *ast.Literal:
@@ -97,6 +122,8 @@ func CompileExpression(expr ast.Expr) (core.EvalFunc, error) {
 				Span:  node.Range,
 			}
 
+			// Provide a consistent message for out-of-range numbers while
+			// keeping the original conversion error available to callers.
 			if node.Kind == token.Number && errors.Is(err, strconv.ErrRange) {
 				compileErr.Message = "numeric literal is out of range"
 			}
@@ -112,13 +139,21 @@ func CompileExpression(expr ast.Expr) (core.EvalFunc, error) {
 	}
 }
 
-// compileBinary resolves a binary operator and compiles both operands. During
-// evaluation, operands are evaluated from left to right.
+// compileBinary prepares an operation involving two expressions.
 //
-// Logical operators are handled separately to support short-circuit evaluation.
+// For example, compiling price * quantity creates a function for reading each
+// field and selects the multiplication operation.
+//
+// When a record is processed, the left expression is evaluated first, followed
+// by the right expression. Their results are passed to the selected operation.
+//
+// Logical operators are handled separately by compileLogical because they may
+// only need to evaluate one side.
 func compileBinary(node *ast.Binary) (core.EvalFunc, error) {
 	var operation func(any, any) (any, error)
 
+	// Choose the operation once during compilation so that the operator does
+	// not need to be checked for every record.
 	switch node.Operator.Kind {
 	case token.Plus:
 		operation = eval.Add
@@ -170,6 +205,9 @@ func compileBinary(node *ast.Binary) (core.EvalFunc, error) {
 		return nil, err
 	}
 
+	// If the operation fails, report the location of the operator that caused
+	// the error. Errors from either expression already carry their own
+	// location.
 	span := node.Operator.Span
 
 	return func(item core.Item) (any, error) {
@@ -194,10 +232,13 @@ func compileBinary(node *ast.Binary) (core.EvalFunc, error) {
 	}, nil
 }
 
-// compileCall resolves a built-in function, checks the number of arguments and
+// compileCall looks up a built-in function, checks its argument count and
 // compiles each argument.
 //
-// Arguments are evaluated from left to right before the function is called.
+// For example, compiling contains(lower(name), "ash") prepares the call to
+// lower and the string literal before preparing the call to contains.
+//
+// Arguments are evaluated from left to right when a record is processed.
 func compileCall(node *ast.Call) (core.EvalFunc, error) {
 	name := node.Name.Lexeme
 	span := node.Name.Span
@@ -210,6 +251,8 @@ func compileCall(node *ast.Call) (core.EvalFunc, error) {
 		}
 	}
 
+	// Arity is the number of arguments a function accepts. Current built-in
+	// functions accept either one or two arguments.
 	var arity int
 	switch {
 	case builtin.Unary != nil && builtin.Binary == nil:
@@ -291,8 +334,13 @@ func compileCall(node *ast.Call) (core.EvalFunc, error) {
 	}, nil
 }
 
-// compileLiteral converts a literal into its Go value during compilation. The
-// returned evaluator reuses that value for every record.
+// compileLiteral converts a literal into its Go value once during compilation.
+//
+// For example, the numeric literal 42 becomes an int64 and the string literal
+// "Alice" becomes a Go string.
+//
+// The returned function reuses the same value for every record because a
+// literal does not depend on the input.
 func compileLiteral(literal *ast.Literal) (core.EvalFunc, error) {
 	var value any
 	switch literal.Kind {
@@ -317,6 +365,10 @@ func compileLiteral(literal *ast.Literal) (core.EvalFunc, error) {
 
 	case token.String:
 		var text string
+
+		// The lexer has already checked the string's syntax. Decode its quotes
+		// and escape sequences once so that every record can use the resulting
+		// Go string.
 		err := json.Unmarshal([]byte(literal.Raw), &text)
 		if err != nil {
 			return nil, fmt.Errorf("invalid string literal %q: %w", literal.Raw, err)
@@ -341,10 +393,19 @@ func compileLiteral(literal *ast.Literal) (core.EvalFunc, error) {
 	}, nil
 }
 
-// compileLogical compiles both operands of an && or || expression.
+// compileLogical compiles an expression using && or ||.
 //
-// During evaluation, the right operand is skipped when the left operand alone
-// determines the result. Both operands must still compile successfully.
+// During evaluation, the right side is skipped when the left side is enough to
+// determine the result. This is known as short-circuit evaluation.
+//
+// For example, in active && age >= 18, the age field is never read when active
+// is false.
+//
+// Similarly, in admin || active, the active field is never read when admin is
+// true.
+//
+// Both sides must still compile successfully, even if one side may be skipped
+// during execution.
 func compileLogical(node *ast.Binary) (core.EvalFunc, error) {
 	left, err := CompileExpression(node.Left)
 	if err != nil {
@@ -374,6 +435,8 @@ func compileLogical(node *ast.Binary) (core.EvalFunc, error) {
 			}
 		}
 
+		// A false left side determines the result of &&. A true left side
+		// determines the result of ||.
 		if (isAnd && !leftBool) || (!isAnd && leftBool) {
 			return leftBool, nil
 		}
@@ -394,16 +457,20 @@ func compileLogical(node *ast.Binary) (core.EvalFunc, error) {
 	}, nil
 }
 
-// compileUnary compiles a logical or numeric negation. Directly negated integer
-// literals are resolved during compilation.
+// compileUnary prepares an operation applied to a single expression, such as
+// !active or -price.
+//
+// A minus sign applied directly to an integer literal is handled during
+// compilation. Other values are evaluated and negated when a record is
+// processed.
 func compileUnary(node *ast.Unary) (core.EvalFunc, error) {
 	var operation func(any) (any, error)
 
 	switch node.Operator.Kind {
 	case token.Minus:
-		// Parse the sign and digits together so that math.MinInt64 can be
-		// represented even though its positive equivalent exceeds
-		// math.MaxInt64.
+		// Parse the sign and digits together. The smallest int64 value,
+		// -9223372036854775808, is valid, but its positive equivalent
+		// is larger than the maximum value an int64 can hold.
 		literal, ok := node.Operand.(*ast.Literal)
 		if ok && literal.Kind == token.Number && !strings.ContainsAny(literal.Raw, ".eE") {
 			signed := "-" + literal.Raw

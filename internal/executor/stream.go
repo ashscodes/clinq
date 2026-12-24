@@ -7,29 +7,51 @@ import (
 	"github.com/ashscodes/clinq/internal/core"
 )
 
-// event carries either a single record or an error between workers. An error is
-// the final event in a stream. No further records are sent after it.
+// event carries a record or an error from one worker to the next.
+//
+// A record allows processing to continue. An error ends the stream and no
+// further records are sent.
 type event struct {
-	err  error
-	item core.Item
+	err  error     // Failure reported by the worker.
+	item core.Item // Record passed to the next stage.
 }
 
-// stream connects a worker to its consumer through a channel of events. The
-// worker owns and closes the channel. The consumer can stop the worker when it
-// no longer needs additional records.
+// stream connects a worker that produces records to the next stage that
+// receives them.
+//
+// For example, in where(active).take(5), the filter produces matching records
+// and the limit receives them.
+//
+// Records and errors travel forwards through the events channel. The receiving
+// stage can request that the producing worker stops when it no longer needs any
+// records.
+//
+// The producing worker is responsible for closing the channel.
+//
+// Records and errors move forwards through the pipeline. Requests to stop
+// reading move backwards.
+//
+//	Source ──→ Filter ──→ Project ──→ Limit ──→ Output
+//	       ←──        ←──         ←──
+//
+// When the limit has received enough records, it stops the projection worker.
+// The projection worker stops the filter, which in turn stops the source.
 type stream struct {
 	events <-chan event       // Records and errors received in order.
 	stop   context.CancelFunc // Requests that the producing worker stop.
 }
 
-// receive waits for the next event or context cancellation. The boolean reports
-// whether an event was received.
+// receive waits for a record, a worker error, the end of the stream or context
+// cancellation.
 //
-// An error returned directly by receive indicates context cancellation. Errors
-// from upstream workers are carried by the event itself.
+// The boolean reports whether an event was received. A false value with no error
+// means the stream has ended.
+//
+// An error returned directly by receive indicates cancellation. An error
+// reported by an earlier worker is carried inside the event.
 func receive(ctx context.Context, src <-chan event) (event, bool, error) {
-	// Check for existing cancellation before selecting between a ready channel
-	// and a cancelled context.
+	// Check for cancellation before waiting. If both the channel and the
+	// context are ready, select may otherwise choose to receive another record.
 	err := ctx.Err()
 	if err != nil {
 		return event{}, false, err
@@ -44,8 +66,10 @@ func receive(ctx context.Context, src <-chan event) (event, bool, error) {
 	}
 }
 
-// send delivers an event to the receiving worker or returns the context error
-// if cancellation interrupts the send.
+// send passes an event to the next worker.
+//
+// If the receiving worker is busy, send waits until it is ready. Cancelling the
+// context interrupts that wait so that the sending worker can stop.
 func send(ctx context.Context, dst chan<- event, value event) error {
 	// Check for existing cancellation before selecting between a ready channel
 	// and a cancelled context.
@@ -63,18 +87,21 @@ func send(ctx context.Context, dst chan<- event, value event) error {
 	}
 }
 
-// startWorker starts a goroutine that produces records and returns a stream
-// through which they can be received.
+// startWorker runs a function in a new goroutine and returns a stream through
+// which its results can be received.
 //
-// Each worker has its own cancellation context, allowing consumers to stop
-// individual workers without cancelling the entire execution.
+// Each worker has its own cancellation context. This allows a stage to stop
+// earlier workers without cancelling the entire query.
 //
-// When the worker finishes, it stops its upstream producer, if present, and
-// closes its output channel. If the worker fails, it attempts to deliver the
-// error before closing the channel.
+// For example, in where(active).take(5), the limit can stop the filter after
+// receiving five matching records. The filter then stops the source.
 //
-// The worker is registered with the supplied wait group so that the executor
-// can wait for it to exit.
+// When a worker finishes, it requests that its input stops and closes its
+// output channel. Any failure is passed to the next stage while it is still
+// waiting for results.
+//
+// The worker is registered with the wait group so that [Run] can wait for it to
+// finish.
 func startWorker(
 	ctx context.Context,
 	workers *sync.WaitGroup,
@@ -82,11 +109,14 @@ func startWorker(
 	run func(context.Context, func(core.Item) error) error) stream {
 	workerCtx, stop := context.WithCancel(ctx)
 
-	// An unbuffered channel makes the producer wait until the consumer is ready
-	// to receive each event.
+	// An unbuffered channel makes the producer wait until the next worker is
+	// ready. This prevents a faster stage from building up a queue of records
+	// while a slower stage processes them.
 	events := make(chan event)
 
 	workers.Go(func() {
+		// Deferred calls run in reverse order. Stop the input first, then close
+		// the output channel and release the worker's context.
 		defer stop()
 		defer close(events)
 

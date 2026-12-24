@@ -2,20 +2,20 @@ package json
 
 import (
 	"errors"
-	"math"
-	"strconv"
-	"strings"
 
 	stdjson "encoding/json"
 
 	"github.com/ashscodes/clinq/internal/core"
+	"github.com/ashscodes/clinq/internal/jsonnumber"
 )
 
-// normalizeJSONRecord converts a decoded JSON object into a record suitable for
-// query execution.
+// normalizeJSONRecord converts a decoded JSON object into a [core.Item].
 //
-// The top-level value must be a non-nil object. Numeric values are normalised
-// throughout the record, including nested objects and arrays.
+// Each record must be a JSON object. Other top-level values, such as arrays,
+// strings and null, are rejected.
+//
+// Numbers are converted to the types supported by clinq, including those inside
+// nested objects and arrays.
 func normalizeJSONRecord(value any) (core.Item, error) {
 	object, ok := value.(map[string]any)
 	if !ok || object == nil {
@@ -34,42 +34,25 @@ func normalizeJSONRecord(value any) (core.Item, error) {
 	return core.Item(result), nil
 }
 
-// normalizeJSONValue converts JSON numbers into the numeric types supported by
-// clinq.
+// normalizeJSONValue converts decoded JSON numbers into the numeric types
+// supported by clinq.
 //
-// Integer literals are converted to int64. Numbers containing a decimal point
-// or exponent are converted to float64. Integers outside the int64 range and
-// non-finite floating-point values are rejected.
+// For example, 42 becomes an int64, while 42.0 and 4.2e1 become float64 values.
 //
-// Objects and arrays are normalised recursively in place. All other values are
-// returned unchanged.
+// Nested objects and arrays are checked recursively. Strings, booleans and null
+// values are left unchanged.
+//
+// The decoded record belongs to the adapter at this point, so its contents can
+// be updated directly without creating a copy.
 func normalizeJSONValue(value any) (any, error) {
 	switch value := value.(type) {
 	case stdjson.Number:
-		raw := value.String()
+		// The JSON decoder has already checked the number's syntax, so only
+		// conversion and range checks are needed.
+		return jsonnumber.ConvertDecoded(value)
 
-		// Use the original spelling to distinguish integers from floating-point
-		// values and avoid losing precision through an intermediate conversion.
-		if !strings.ContainsAny(raw, ".eE") {
-			number, err := strconv.ParseInt(raw, 10, 64)
-			if err != nil {
-				return nil, errors.New("JSON integer is outside int64 range")
-			}
-			return number, nil
-		}
-
-		number, err := strconv.ParseFloat(raw, 64)
-		if err != nil && !errors.Is(err, strconv.ErrRange) {
-			return nil, errors.New("invalid JSON decimal")
-		}
-
-		if math.IsNaN(number) || math.IsInf(number, 0) {
-			return nil, errors.New("JSON decimal is outside finite float64 range")
-		}
-		return number, nil
-
-	// The adapter still owns the decoded record, so nested values can be
-	// updated in place without allocating replacement collections.
+	// The adapter has just decoded this record and has not shared it with the
+	// query yet. It is safe to update its values directly.
 	case map[string]any:
 		for key, child := range value {
 			result, err := normalizeJSONValue(child)

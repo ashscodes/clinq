@@ -91,6 +91,9 @@ type referenceResult struct {
 	items   []core.Item
 }
 
+// referenceRunner works out the expected results without goroutines or
+// channels. Each stage asks the previous one for a record only when it needs
+// one.
 type referenceRunner struct {
 	cursor     int
 	items      []core.Item
@@ -103,6 +106,7 @@ type referenceRunner struct {
 }
 
 func (r *referenceRunner) next(i int) (core.Item, bool, error) {
+	// Stepping back past the first stage takes us to the input records.
 	if i < 0 {
 		if r.cursor == len(r.items) {
 			return nil, false, nil
@@ -118,6 +122,8 @@ func (r *referenceRunner) next(i int) (core.Item, bool, error) {
 		return r.nextOrder(i)
 	}
 
+	// Check the limit before asking for another record. Reading one too many
+	// could expose an error the query should never see.
 	if step.Kind == core.Limit && r.remaining[i] == 0 {
 		return nil, false, nil
 	}
@@ -128,6 +134,8 @@ func (r *referenceRunner) next(i int) (core.Item, bool, error) {
 			return nil, ok, err
 		}
 
+		// Each stage counts the records it receives. After a filter, the
+		// first record here might have been the tenth record in the input.
 		r.ordinals[i]++
 
 		switch step.Kind {
@@ -236,6 +244,9 @@ func (r *referenceRunner) nextOrder(index int) (core.Item, bool, error) {
 			items = append(items, referenceOrderItem{item: item, key: key})
 		}
 
+		// Use a simple insertion sort to check the executor's sort
+		// independently. Leaving equal neighbours in place preserves the
+		// input order.
 		for i := 1; i < len(items); i++ {
 			for j := i; j > 0; j-- {
 				left := items[j].key
@@ -709,8 +720,8 @@ func FuzzRun(f *testing.F) {
 		query := fuzzQuery(stages)
 		plan := compilePlan(t, query)
 
-		// Keep the model's fixture separate so Run cannot alter the oracle
-		// input.
+		// Give the executor its own records so any changes it makes cannot
+		// also change the expected results.
 		modelItems := fuzzItems(rows)
 		runItems := fuzzItems(rows)
 		want := runReference(plan, modelItems)
@@ -1216,6 +1227,8 @@ func makeReferenceFailure(
 	}
 }
 
+// makeReferenceOrderedKey uses exact fractions for numeric keys so the
+// reference comparison never rounds a large integer to a float.
 func makeReferenceOrderedKey(value any) (referenceOrderedKey, bool) {
 	switch v := value.(type) {
 	case int64:

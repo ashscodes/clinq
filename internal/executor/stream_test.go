@@ -67,6 +67,9 @@ func TestReceive(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 
+			// Buffer the event so it can already be waiting when we cancel.
+			// An earlier cancellation should win even when a record is
+			// ready.
 			events := make(chan event, 1)
 			if tt.send {
 				events <- tt.value
@@ -124,6 +127,8 @@ func TestWorkerStopWhileReceiving(t *testing.T) {
 			close(done)
 		}()
 
+		// No one sends on input. Wait until the worker is blocked so the
+		// test exercises cancellation during a read.
 		synctest.Wait()
 
 		select {
@@ -178,6 +183,8 @@ func TestWorkerStopWithUndeliveredError(t *testing.T) {
 			close(done)
 		}()
 
+		// No one reads the error. Wait until the worker is blocked trying to
+		// send it, then check that stopping the stream releases it.
 		synctest.Wait()
 
 		select {
@@ -192,6 +199,8 @@ func TestWorkerStopWithUndeliveredError(t *testing.T) {
 		default:
 		}
 
+		// Several callers may stop the same stream at once. All should
+		// return safely without cancelling the parent context.
 		var stoppers sync.WaitGroup
 
 		for range 8 {

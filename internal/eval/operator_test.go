@@ -95,6 +95,9 @@ func TestCompareOrdered(t *testing.T) {
 }
 
 func TestCompareValidated(t *testing.T) {
+	// Sorting checks the keys before comparing them. Even here, the
+	// comparison must distinguish large integers that would round to
+	// the same float64.
 	tests := []struct {
 		left  any
 		right any
@@ -296,6 +299,9 @@ func TestValidateOrdered(t *testing.T) {
 }
 
 func TestValidateOrderKey(t *testing.T) {
+	// A nil first value means we are checking the first record. Its
+	// key sets the rule for the rest of the sort. Integers and floats
+	// can be mixed, but a string such as "1" stays a string.
 	tests := []struct {
 		first any
 		key   any

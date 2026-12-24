@@ -14,6 +14,8 @@ import (
 	"time"
 )
 
+// The parent and child share the pipe's status flags. Checking both starting
+// modes catches a CLI that always resets stdin to blocking mode.
 func TestCLIArgumentPathsPreserveInheritedStdinMode(t *testing.T) {
 	executable := buildCLI(t)
 
@@ -203,6 +205,9 @@ func TestCLIInterruptPreservesInheritedStdinMode(t *testing.T) {
 				t.Fatalf("writing stdin: %v", err)
 			}
 
+			// Wait for the first record to reach stdout before sending the
+			// interrupt. This exercises cleanup after the CLI has used
+			// stdin.
 			const wantPrefix = `[{"id":1}`
 			prefix := make([]byte, len(wantPrefix))
 			_, err = io.ReadFull(stdout, prefix)

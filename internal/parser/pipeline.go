@@ -1,24 +1,27 @@
-// Package pipeline parses a clinq query into an ordered sequence of stages and
-// their arguments.
-package pipeline
+package parser
 
 import (
 	"github.com/ashscodes/clinq/internal/ast"
-	"github.com/ashscodes/clinq/internal/parser"
-	"github.com/ashscodes/clinq/internal/parser/expression"
 	"github.com/ashscodes/clinq/internal/token"
 )
 
-// Parse reads a complete query from a sequence of tokens and returns its
-// pipeline syntax tree.
+// ParsePipeline reads a complete sequence of tokens and returns an
+// [ast.Pipeline].
 //
-// Each stage consists of a name and a parenthesised list of arguments. Stages
-// are separated by dots, and each argument is parsed as an expression.
+// Each stage consists of a name followed by parentheses containing zero or more
+// arguments. Dots separate consecutive stages.
 //
-// The compiler determines whether a stage is supported and whether its
-// arguments are valid for that stage.
-func Parse(tokens []token.Token) (*ast.Pipeline, error) {
-	cursor, err := parser.NewCursor(tokens)
+// For example, the query:
+//
+//	where(age >= 18).select(name)
+//
+// contains two stages. The first has a comparison expression as its argument,
+// and the second has a field expression.
+//
+// [ParseExpression] handles the arguments within each stage. The compiler
+// checks whether the stages are supported and their arguments are valid.
+func ParsePipeline(tokens []token.Token) (*ast.Pipeline, error) {
+	cursor, err := NewCursor(tokens)
 	if err != nil {
 		return nil, err
 	}
@@ -37,11 +40,14 @@ func Parse(tokens []token.Token) (*ast.Pipeline, error) {
 		}
 
 		var args []ast.Expr
+
+		// Some stages, such as count(), have no arguments. An immediate closing
+		// parenthesis completes the argument list.
 		if cursor.Peek().Kind != token.RightParen {
 			for {
 				// The expression parser leaves the next comma or closing
 				// parenthesis for the pipeline parser to consume.
-				arg, err := expression.Parse(cursor)
+				arg, err := ParseExpression(cursor)
 				if err != nil {
 					return nil, err
 				}
@@ -67,6 +73,8 @@ func Parse(tokens []token.Token) (*ast.Pipeline, error) {
 			},
 		})
 
+		// The pipeline spans from the first stage name to the closing
+		// parenthesis of the final stage, excluding surrounding whitespace.
 		if cursor.Peek().Kind == token.EOF {
 			return &ast.Pipeline{
 				Range: token.Span{

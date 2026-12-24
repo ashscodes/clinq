@@ -1,4 +1,4 @@
-package expression
+package parser
 
 import (
 	"errors"
@@ -8,7 +8,6 @@ import (
 
 	"github.com/ashscodes/clinq/internal/ast"
 	"github.com/ashscodes/clinq/internal/lexer"
-	"github.com/ashscodes/clinq/internal/parser"
 	"github.com/ashscodes/clinq/internal/token"
 )
 
@@ -37,7 +36,7 @@ func FuzzExpression(f *testing.F) {
 				t.Fatalf("error returned with partial tree: %#v", expr)
 			}
 
-			parseErr, ok := errors.AsType[*parser.Error](err)
+			parseErr, ok := errors.AsType[*Error](err)
 			if ok {
 				start := parseErr.Span.Start.Offset
 				end := parseErr.Span.End.Offset
@@ -52,6 +51,8 @@ func FuzzExpression(f *testing.F) {
 			t.Fatal("successful parse returned nil")
 		}
 
+		// Keep the parent's position with each expression. For example, the
+		// range for a function call must include all of its arguments.
 		type entry struct {
 			expr      ast.Expr
 			parent    token.Span
@@ -128,12 +129,12 @@ func TestParseAddition(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c, err := parser.NewCursor(tokens)
+	c, err := NewCursor(tokens)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	got, err := Parse(c)
+	got, err := ParseExpression(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -201,9 +202,9 @@ func TestParseAllRejectsTrailingTokens(t *testing.T) {
 		t.Run(tt.source, func(t *testing.T) {
 			got, err := parseAll(tt.source)
 
-			var parseErr *parser.Error
+			var parseErr *Error
 			if !errors.As(err, &parseErr) {
-				t.Fatalf("got error %v, want *parser.Error", err)
+				t.Fatalf("got error %v, want *Error", err)
 			}
 
 			if got != nil {
@@ -218,6 +219,9 @@ func TestParseAllRejectsTrailingTokens(t *testing.T) {
 }
 
 func TestParseBinaryPrecedence(t *testing.T) {
+	// The expected parentheses show how the parser groups each expression.
+	// For example, multiplication takes priority over addition, while
+	// repeated subtraction groups from left to right.
 	tests := []struct {
 		source string
 		want   string
@@ -275,12 +279,12 @@ func TestParseBinaryPrecedence(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			c, err := parser.NewCursor(tokens)
+			c, err := NewCursor(tokens)
 			if err != nil {
 				t.Fatal(err)
 			}
 
-			got, err := Parse(c)
+			got, err := ParseExpression(c)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -300,9 +304,9 @@ func TestParseBinaryPrecedence(t *testing.T) {
 func TestParseDoubleDot(t *testing.T) {
 	got, err := parseAll("a..b")
 
-	parseErr, ok := errors.AsType[*parser.Error](err)
+	parseErr, ok := errors.AsType[*Error](err)
 	if !ok {
-		t.Fatalf("got error %v, want *parser.Error", err)
+		t.Fatalf("got error %v, want *Error", err)
 	}
 
 	if got != nil {
@@ -333,12 +337,12 @@ func TestParseEmptyCall(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c, err := parser.NewCursor(tokens)
+	c, err := NewCursor(tokens)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	got, err := Parse(c)
+	got, err := ParseExpression(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,12 +374,12 @@ func TestParseFieldPath(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c, err := parser.NewCursor(tokens)
+	c, err := NewCursor(tokens)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	got, err := Parse(c)
+	got, err := ParseExpression(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,12 +407,12 @@ func TestParseGroup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c, err := parser.NewCursor(tokens)
+	c, err := NewCursor(tokens)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	got, err := Parse(c)
+	got, err := ParseExpression(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -493,16 +497,16 @@ func TestParseInvalidCalls(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			c, err := parser.NewCursor(tokens)
+			c, err := NewCursor(tokens)
 			if err != nil {
 				t.Fatal(err)
 			}
 
-			got, err := Parse(c)
+			got, err := ParseExpression(c)
 
-			var parseErr *parser.Error
+			var parseErr *Error
 			if !errors.As(err, &parseErr) {
-				t.Fatalf("got error %v, want *parser.Error", err)
+				t.Fatalf("got error %v, want *Error", err)
 			}
 
 			if got != nil {
@@ -546,16 +550,16 @@ func TestParseInvalidGroups(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			c, err := parser.NewCursor(tokens)
+			c, err := NewCursor(tokens)
 			if err != nil {
 				t.Fatal(err)
 			}
 
-			got, err := Parse(c)
+			got, err := ParseExpression(c)
 
-			var parseErr *parser.Error
+			var parseErr *Error
 			if !errors.As(err, &parseErr) {
-				t.Fatalf("got error %v, want *parser.Error", err)
+				t.Fatalf("got error %v, want *Error", err)
 			}
 
 			if got != nil {
@@ -574,17 +578,19 @@ func TestParseInvalidGroups(t *testing.T) {
 }
 
 func TestParseLeavesDelimiter(t *testing.T) {
+	// Only a+b belongs to this expression. The caller needs the comma to
+	// tell that another argument follows.
 	tokens, err := lexer.Lex("a+b, c")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	c, err := parser.NewCursor(tokens)
+	c, err := NewCursor(tokens)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	got, err := Parse(c)
+	got, err := ParseExpression(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -598,7 +604,7 @@ func TestParseLeavesDelimiter(t *testing.T) {
 	}
 
 	c.Advance()
-	got, err = Parse(c)
+	got, err = ParseExpression(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -638,12 +644,12 @@ func TestParseLiterals(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			c, err := parser.NewCursor(tokens)
+			c, err := NewCursor(tokens)
 			if err != nil {
 				t.Fatal(err)
 			}
 
-			got, err := Parse(c)
+			got, err := ParseExpression(c)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -666,6 +672,8 @@ func TestParseLiterals(t *testing.T) {
 }
 
 func TestParseLongFieldPath(t *testing.T) {
+	// All four names belong to one field path. Adding another name extends
+	// the path without nesting another expression.
 	got, err := parseAll("a.b.c.d")
 	if err != nil {
 		t.Fatal(err)
@@ -688,16 +696,16 @@ func TestParseMissingFieldSegment(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c, err := parser.NewCursor(tokens)
+	c, err := NewCursor(tokens)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	got, err := Parse(c)
+	got, err := ParseExpression(c)
 
-	var parseErr *parser.Error
+	var parseErr *Error
 	if !errors.As(err, &parseErr) {
-		t.Fatalf("got error %v, want *parser.Error", err)
+		t.Fatalf("got error %v, want *Error", err)
 	}
 
 	if got != nil {
@@ -717,16 +725,16 @@ func TestParseMissingOperand(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			c, err := parser.NewCursor(tokens)
+			c, err := NewCursor(tokens)
 			if err != nil {
 				t.Fatal(err)
 			}
 
-			got, err := Parse(c)
+			got, err := ParseExpression(c)
 
-			var parseErr *parser.Error
+			var parseErr *Error
 			if !errors.As(err, &parseErr) {
-				t.Fatalf("got error %v, want *parser.Error", err)
+				t.Fatalf("got error %v, want *Error", err)
 			}
 
 			if got != nil {
@@ -768,6 +776,8 @@ func TestParseNegatedGroup(t *testing.T) {
 }
 
 func TestParseNegativeIntegerBoundary(t *testing.T) {
+	// The digits alone exceed the largest int64. The compiler needs
+	// the minus sign as well to recognise the smallest int64.
 	got, err := parseAll("-9223372036854775808")
 	if err != nil {
 		t.Fatal(err)
@@ -816,17 +826,20 @@ func TestParseNestedCallArguments(t *testing.T) {
 }
 
 func TestParseNestedCallLeavesDelimiter(t *testing.T) {
+	// The first comma separates the arguments to contains. The comma in
+	// "x,y" is part of the string. Only the comma before active belongs to
+	// the caller.
 	tokens, err := lexer.Lex(`contains(lower(name), "x,y"), active)`)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	c, err := parser.NewCursor(tokens)
+	c, err := NewCursor(tokens)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	got, err := Parse(c)
+	got, err := ParseExpression(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -867,7 +880,7 @@ func TestParseNestedCallLeavesDelimiter(t *testing.T) {
 	}
 
 	c.Advance()
-	got, err = Parse(c)
+	got, err = ParseExpression(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -927,17 +940,19 @@ func TestParseNestedGroups(t *testing.T) {
 }
 
 func TestParsePrecedence(t *testing.T) {
+	// The parser groups this as ((age + 5) > 30) && active. The outermost
+	// operation is &&, so the comparison forms the left side of the tree.
 	tokens, err := lexer.Lex("age + 5 > 30 && active")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	c, err := parser.NewCursor(tokens)
+	c, err := NewCursor(tokens)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	got, err := Parse(c)
+	got, err := ParseExpression(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -993,6 +1008,8 @@ func TestParsePrecedence(t *testing.T) {
 }
 
 func TestParseRecursionLimit(t *testing.T) {
+	// The innermost x counts as one level. Wrapping it 255 times reaches the
+	// limit of 256. Arguments side by side all share the same depth.
 	tests := []struct {
 		name    string
 		source  string
@@ -1045,9 +1062,9 @@ func TestParseRecursionLimit(t *testing.T) {
 				return
 			}
 
-			parseErr, ok := errors.AsType[*parser.Error](err)
+			parseErr, ok := errors.AsType[*Error](err)
 			if !ok {
-				t.Fatalf("got error %v, want *parser.Error", err)
+				t.Fatalf("got error %v, want *Error", err)
 			}
 
 			if parseErr.Message != "expression nesting limit exceeded" {
@@ -1062,6 +1079,9 @@ func TestParseRecursionLimit(t *testing.T) {
 }
 
 func TestParseTreeDepthLimit(t *testing.T) {
+	// Each addition wraps the result so far, as in ((x + x) + x) + x. The
+	// parser can build this in a loop, so the finished tree needs its own
+	// depth check.
 	tests := []struct {
 		name    string
 		terms   int
@@ -1094,9 +1114,9 @@ func TestParseTreeDepthLimit(t *testing.T) {
 				return
 			}
 
-			parseErr, ok := errors.AsType[*parser.Error](err)
+			parseErr, ok := errors.AsType[*Error](err)
 			if !ok {
-				t.Fatalf("got error %v, want *parser.Error", err)
+				t.Fatalf("got error %v, want *Error", err)
 			}
 
 			if parseErr.Message != "expression tree depth limit exceeded" {
@@ -1111,6 +1131,8 @@ func TestParseTreeDepthLimit(t *testing.T) {
 }
 
 func TestParseUnaryPrecedence(t *testing.T) {
+	// A leading ! or - applies to the expression immediately after it. For
+	// example, -a*b groups as (-a)*b.
 	tests := []struct {
 		source string
 		want   string
@@ -1136,12 +1158,12 @@ func TestParseUnaryPrecedence(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			c, err := parser.NewCursor(tokens)
+			c, err := NewCursor(tokens)
 			if err != nil {
 				t.Fatal(err)
 			}
 
-			got, err := Parse(c)
+			got, err := ParseExpression(c)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1169,6 +1191,8 @@ func TestParseUnicodeOperatorPosition(t *testing.T) {
 		t.Fatalf("got %T, want *ast.Binary", got)
 	}
 
+	// The é takes two bytes but one column. With the quotes and space, four
+	// characters occupy five bytes before the operator.
 	want := token.Position{Offset: 5, Line: 1, Column: 5}
 	if binary.Operator.Kind != token.EqualEqual || binary.Operator.Span.Start != want {
 		t.Fatalf("unexpected operator: %+v", binary.Operator)
@@ -1182,12 +1206,12 @@ func parseAll(source string) (ast.Expr, error) {
 		return nil, err
 	}
 
-	c, err := parser.NewCursor(tokens)
+	c, err := NewCursor(tokens)
 	if err != nil {
 		return nil, err
 	}
 
-	expr, err := Parse(c)
+	expr, err := ParseExpression(c)
 	if err != nil {
 		return nil, err
 	}
@@ -1200,6 +1224,8 @@ func parseAll(source string) (ast.Expr, error) {
 	return expr, nil
 }
 
+// shape adds parentheses around operations so the tests can compare how
+// expressions are grouped without checking every token position.
 func shape(t testing.TB, expr ast.Expr) string {
 	t.Helper()
 

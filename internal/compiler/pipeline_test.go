@@ -9,7 +9,7 @@ import (
 	"github.com/ashscodes/clinq/internal/ast"
 	"github.com/ashscodes/clinq/internal/core"
 	"github.com/ashscodes/clinq/internal/lexer"
-	"github.com/ashscodes/clinq/internal/parser/pipeline"
+	"github.com/ashscodes/clinq/internal/parser"
 	"github.com/ashscodes/clinq/internal/token"
 )
 
@@ -49,11 +49,13 @@ func FuzzCompilePipeline(f *testing.F) {
 			return
 		}
 
-		tree, err := pipeline.Parse(tokens)
+		tree, err := parser.ParsePipeline(tokens)
 		if err != nil {
 			return
 		}
 
+		// Compiling the same tree twice should produce matching plans or
+		// report the same problem at the same location.
 		first, firstErr := CompilePipeline(tree)
 		second, secondErr := CompilePipeline(tree)
 
@@ -406,6 +408,8 @@ func TestCompilePipelineConsecutiveLimits(t *testing.T) {
 }
 
 func TestCompilePipelineCount(t *testing.T) {
+	// The plan stores count separately from the steps that feed it. A query
+	// containing only count() therefore has zero steps.
 	tests := []struct {
 		source    string
 		wantSteps int
@@ -511,6 +515,9 @@ func TestCompilePipelineCountErrors(t *testing.T) {
 }
 
 func TestCompilePipelineDefersRecordChecks(t *testing.T) {
+	// Calling the predicate directly bypasses the executor. The lookup
+	// for "missing" still fails, but the predicate can return 1 because
+	// the executor normally checks that the result is a boolean.
 	tests := []struct {
 		source  string
 		want    any
@@ -880,6 +887,9 @@ func TestCompilePipelineFirstLastErrors(t *testing.T) {
 }
 
 func TestCompilePipelineGroupedErrorSpans(t *testing.T) {
+	// Extra parentheses should leave the error pointing at the expression
+	// inside them. In the first case both paths would create a field named
+	// city, so the second path causes the conflict.
 	tests := []struct {
 		source    string
 		highlight string
@@ -919,7 +929,7 @@ func TestCompilePipelineGroupedTakeOverflow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	tree, err := pipeline.Parse(tokens)
+	tree, err := parser.ParsePipeline(tokens)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -965,7 +975,8 @@ func TestCompilePipelineIndependentOfAST(t *testing.T) {
 		t.Fatal("expected projection field")
 	}
 
-	// Mutate only after compilation has finished.
+	// Change the original field paths after compilation. The plan must still
+	// read active and address.city from the record.
 	predicateField.Parts[0] = "changed"
 	projectionField.Parts[0] = "changed"
 	projectionField.Parts[1] = "changed"
@@ -1127,13 +1138,16 @@ func TestCompilePipelineOrderingErrors(t *testing.T) {
 }
 
 func TestCompilePipelineOversizedTakeDiagnostic(t *testing.T) {
+	// A very long number makes it easy to spot an error that repeats the
+	// entire input. Callers should still be able to find the range error and
+	// the location of the number.
 	digits := strings.Repeat("9", 5000)
 	tokens, err := lexer.Lex("take(" + digits + ")")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	tree, err := pipeline.Parse(tokens)
+	tree, err := parser.ParsePipeline(tokens)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1220,7 +1234,8 @@ func TestCompilePipelineProjectionBeforeFilter(t *testing.T) {
 		t.Fatalf("unexpected steps: %+v", steps)
 	}
 
-	// Simulate the record produced by the projection.
+	// The filter receives only the fields kept by select. Moving the filter
+	// ahead of select would allow it to see age and change the result.
 	projected := core.Item{"name": "Sam"}
 	_, err = steps[1].Predicate(projected)
 	if err == nil {
@@ -1386,7 +1401,7 @@ func TestCompilePipelineSelectErrors(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			tree, err := pipeline.Parse(tokens)
+			tree, err := parser.ParsePipeline(tokens)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1643,12 +1658,14 @@ func TestCompilePipelineUnsupportedStages(t *testing.T) {
 }
 
 func TestCompilePipelineValidatesShortCircuitOperand(t *testing.T) {
+	// The compiler checks function names even when the condition would
+	// always skip the call during execution.
 	tokens, err := lexer.Lex("where(false && unknown())")
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	tree, err := pipeline.Parse(tokens)
+	tree, err := parser.ParsePipeline(tokens)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1753,7 +1770,7 @@ func TestCompilePipelineWhereErrors(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			tree, err := pipeline.Parse(tokens)
+			tree, err := parser.ParsePipeline(tokens)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1840,7 +1857,7 @@ func parsePipeline(t testing.TB, source string) *ast.Pipeline {
 		t.Fatal(err)
 	}
 
-	tree, err := pipeline.Parse(tokens)
+	tree, err := parser.ParsePipeline(tokens)
 	if err != nil {
 		t.Fatal(err)
 	}

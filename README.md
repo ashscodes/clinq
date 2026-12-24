@@ -24,7 +24,7 @@ printf '%s\n' '{"name":"Alice","age":32}' '{"name":"Bob","age":16}' '{"name":"Ch
 ```
 
 ```json
-[{"name":"Alice"},{"name":"Charlie"}]
+[{ "name": "Alice" }, { "name": "Charlie" }]
 ```
 
 The CLI detects JSON arrays and JSON Lines automatically. For record queries, it writes a JSON array by default. Add `--output jsonl` for one object per line.
@@ -54,17 +54,19 @@ The default sample gives `19`. Follow the [checkout incident walkthrough](sample
 
 ## Go API
 
-Use [`github.com/ashscodes/clinq`](clinq.go) to compile a query once and run it with your own `clinq.Source` and `clinq.Output`.
+Compile a query once with [`clinq`](clinq.go). Use [`adapter/json`](adapter/json) to read and write JSON, or supply your own source or output.
 
 ```go
 query, err := clinq.Compile("where(age >= 18).select(name).take(2)")
 if err != nil {
 	return err
 }
+src := clinqjson.NewSource(r, clinqjson.Auto)
+out := clinqjson.NewOutput(w, clinqjson.JSONL)
 return query.Run(ctx, src, out)
 ```
 
-The [Go API tests](clinq_test.go) show how to supply records and collect results. The API is still evolving, and the JSON adapters are internal to the module.
+The [complete example](example_test.go) imports `github.com/ashscodes/clinq/adapter/json` as `clinqjson`. The Go API is still evolving.
 
 ## Project status
 
@@ -78,6 +80,11 @@ In an [in-memory benchmark](docs/performance.md#pipeline-throughput) on an Apple
 | --- | --- |
 | [Command line](docs/cli.md) | Input and output formats, exit codes and cancellation |
 | [Query language](docs/language.md) | Stage order, nested fields, expressions and built-in functions |
+| [Go API and adapters](docs/adapters.md) | Run queries, supply records and handle errors |
 | [How clinq works](docs/architecture.md) | How a query becomes a streaming pipeline |
 | [Performance](docs/performance.md) | Benchmarks, memory usage and commands to reproduce the results |
 | [Development](docs/development.md) | Tests, Makefile shortcuts and CI checks |
+
+## Licence
+
+clinq is available under the [MIT License](LICENSE).

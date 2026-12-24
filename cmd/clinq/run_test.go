@@ -16,8 +16,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ashscodes/clinq"
 	"github.com/ashscodes/clinq/internal/core"
 
+	clinqjson "github.com/ashscodes/clinq/adapter/json"
 	jsonadapter "github.com/ashscodes/clinq/internal/adapter/json"
 )
 
@@ -92,10 +94,24 @@ func (w *failureWriter) Write(data []byte) (int, error) {
 func TestCLIExecutableSmoke(t *testing.T) {
 	executable := buildCLI(t)
 
+	arrayInput, err := os.ReadFile(filepath.Join("testdata", "people.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	linesInput, err := os.ReadFile(filepath.Join("testdata", "people.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const exampleQuery = "where(age >= 18).select(name).take(2)"
+
 	tests := []struct {
-		name                string
+		adapterFormat       clinqjson.OutputFormat
 		args                []string
+		compareAdapter      bool
 		input               string
+		name                string
 		wantCode            int
 		wantStdout          string
 		wantStderrSubstring string
@@ -136,6 +152,49 @@ func TestCLIExecutableSmoke(t *testing.T) {
 			wantCode:   0,
 			wantStdout: "1\n",
 		},
+		{
+			name:           "README array input and JSON output",
+			compareAdapter: true,
+			adapterFormat:  clinqjson.JSON,
+			args:           []string{exampleQuery},
+			input:          string(arrayInput),
+			wantCode:       0,
+			wantStdout:     "[{\"name\":\"Alice\"},{\"name\":\"Charlie\"}]\n",
+		},
+		{
+			name:           "README array input and JSONL output",
+			compareAdapter: true,
+			adapterFormat:  clinqjson.JSONL,
+			args:           []string{"--output", "jsonl", exampleQuery},
+			input:          string(arrayInput),
+			wantCode:       0,
+			wantStdout:     "{\"name\":\"Alice\"}\n{\"name\":\"Charlie\"}\n",
+		},
+		{
+			name:           "README JSONL input and JSON output",
+			compareAdapter: true,
+			adapterFormat:  clinqjson.JSON,
+			args:           []string{exampleQuery},
+			input:          string(linesInput),
+			wantCode:       0,
+			wantStdout:     "[{\"name\":\"Alice\"},{\"name\":\"Charlie\"}]\n",
+		},
+		{
+			name:           "README JSONL input and JSONL output",
+			compareAdapter: true,
+			adapterFormat:  clinqjson.JSONL,
+			args:           []string{"--output", "jsonl", exampleQuery},
+			input:          string(linesInput),
+			wantCode:       0,
+			wantStdout:     "{\"name\":\"Alice\"}\n{\"name\":\"Charlie\"}\n",
+		},
+		{
+			name:                "invalid output argument",
+			args:                []string{"--output", "yaml", exampleQuery},
+			input:               string(arrayInput),
+			wantCode:            2,
+			wantStderrSubstring: "unsupported output format",
+		},
 	}
 
 	for _, tt := range tests {
@@ -156,6 +215,29 @@ func TestCLIExecutableSmoke(t *testing.T) {
 			if tt.wantStderrSubstring != "" &&
 				!strings.Contains(stderr, tt.wantStderrSubstring) {
 				t.Fatalf("got stderr %q, want it to contain %q", stderr, tt.wantStderrSubstring)
+			}
+
+			if tt.compareAdapter {
+				q, err := clinq.Compile(exampleQuery)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				// Run the same query through the public Go API so we can
+				// compare its output with the CLI byte for byte.
+				var adapterOutput bytes.Buffer
+				src := clinqjson.NewSource(strings.NewReader(tt.input), clinqjson.Auto)
+				out := clinqjson.NewOutput(&adapterOutput, tt.adapterFormat)
+
+				err = q.Run(t.Context(), src, out)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				if stdout != adapterOutput.String() {
+					t.Fatalf("CLI output %q differs from adapter output %q",
+						stdout, adapterOutput.String())
+				}
 			}
 		})
 	}
@@ -270,6 +352,9 @@ func TestCLIInterruptsBlockedFullScan(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Wait for the first result so we know the CLI has started processing
+	// input. Leave stdin open so the scan still needs more data when we
+	// interrupt it.
 	wantPrefix := `[{"id":1}`
 	prefix := make([]byte, len(wantPrefix))
 	_, err = io.ReadFull(stdout, prefix)
@@ -800,6 +885,7 @@ func TestRunDoesNotCloseBorrowedOutputOnCancellation(t *testing.T) {
 		strings.NewReader("{\"name\":\"Alice\"}\n"),
 		nil,
 		func() (io.WriteCloser, bool, error) {
+			// The caller owns this writer, so cancellation must leave it open.
 			return stdout, false, nil
 		},
 		stdout,
@@ -967,6 +1053,8 @@ func TestRunMalformedSecondJSONLRecordReturnsPartialJSON(t *testing.T) {
 	}
 
 	got := stdout.String()
+	// The first record has already reached stdout. The missing closing
+	// bracket tells the reader the array is incomplete.
 	want := `[{"name":"Alice"}`
 	if got != want {
 		t.Fatalf("got partial stdout %q, want %q", got, want)
@@ -1078,6 +1166,8 @@ func TestRunNullableTerminalOutputFormats(t *testing.T) {
 	}
 }
 
+// Ordering needs all the keys before it can emit the first record. A bad key
+// later in the input should leave no records on stdout.
 func TestRunOrderingFailureDoesNotEmitRecords(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -1429,6 +1519,8 @@ func TestRunTerminalLateInputFailure(t *testing.T) {
 func assertJSONLFloatField(t *testing.T, data, want string) {
 	t.Helper()
 
+	// Read the result as the next clinq command would. A value such as 1.0
+	// must still be a float when it reaches the next query.
 	src := jsonadapter.NewSource(strings.NewReader(data), jsonadapter.Lines)
 
 	var items []core.Item
@@ -1455,6 +1547,8 @@ func assertJSONLFloatField(t *testing.T, data, want string) {
 		t.Fatalf("parsing expected float %q: %v", want, err)
 	}
 
+	// Comparing the bits also catches a change from negative zero to
+	// positive zero.
 	if math.Float64bits(got) != math.Float64bits(wantFloat) {
 		t.Fatalf("got float %v (%#x), want %v (%#x)",
 			got,
@@ -1656,6 +1750,8 @@ func runCLIWaitsForAdditionalInput(
 		t.Fatalf("writing first input record: %v", err)
 	}
 
+	// Withhold the second record until the first result arrives. This
+	// catches a CLI that waits for the whole input before writing anything.
 	const firstOutput = "{\"id\":1}\n"
 	first := make([]byte, len(firstOutput))
 	_, err = io.ReadFull(stdout, first)
@@ -1757,6 +1853,8 @@ func runCLIWithOpenStdin(
 		t.Fatalf("writing initial stdin: %v", err)
 	}
 
+	// Keep the write end open while we wait. Closing it here would let the
+	// CLI exit on end of input and hide a failure to stop early.
 	waitDone := make(chan error, 1)
 
 	go func() {

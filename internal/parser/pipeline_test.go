@@ -1,4 +1,4 @@
-package pipeline
+package parser
 
 import (
 	"errors"
@@ -8,7 +8,6 @@ import (
 
 	"github.com/ashscodes/clinq/internal/ast"
 	"github.com/ashscodes/clinq/internal/lexer"
-	"github.com/ashscodes/clinq/internal/parser"
 	"github.com/ashscodes/clinq/internal/token"
 )
 
@@ -33,15 +32,15 @@ func FuzzPipeline(f *testing.F) {
 			return
 		}
 
-		tree, err := Parse(tokens)
+		tree, err := ParsePipeline(tokens)
 		if err != nil {
 			if tree != nil {
 				t.Fatalf("error returned with partial tree: %#v", tree)
 			}
 
-			var parseErr *parser.Error
+			var parseErr *Error
 			if !errors.As(err, &parseErr) {
-				t.Fatalf("got error %v, want parser.Error", err)
+				t.Fatalf("got error %v, want Error", err)
 			}
 
 			start := parseErr.Span.Start.Offset
@@ -56,6 +55,8 @@ func FuzzPipeline(f *testing.F) {
 			t.Fatal("successful parse returned no stages")
 		}
 
+		// EOF can follow trailing whitespace. The pipeline ends at the
+		// closing parenthesis of the last stage, one token before EOF.
 		wantRange := token.Span{
 			Start: tokens[0].Span.Start,
 			End:   tokens[len(tokens)-2].Span.End,
@@ -101,12 +102,14 @@ func FuzzPipeline(f *testing.F) {
 }
 
 func TestParseNestedArguments(t *testing.T) {
+	// The whole contains call is one argument to where. In select,
+	// the dot belongs to the field path and the comma separates fields.
 	tokens, err := lexer.Lex(`where(contains(lower(name), "x,y")).select(address.city, name)`)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	got, err := Parse(tokens)
+	got, err := ParsePipeline(tokens)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,13 +141,15 @@ func TestParseNestedArguments(t *testing.T) {
 }
 
 func TestParseMultilineChain(t *testing.T) {
+	// The name unknown is deliberate. The parser checks the structure
+	// of the query and leaves the compiler to check the stage name.
 	source := " \nunknown()\n  .select(address.city, name) \n"
 	tokens, err := lexer.Lex(source)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	got, err := Parse(tokens)
+	got, err := ParsePipeline(tokens)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +201,7 @@ func TestParseStageChain(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := Parse(tokens)
+	got, err := ParsePipeline(tokens)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -316,14 +321,14 @@ func TestParseSyntaxErrors(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			got, err := Parse(tokens)
+			got, err := ParsePipeline(tokens)
 			if got != nil {
 				t.Fatalf("got partial tree: %#v", got)
 			}
 
-			var parseErr *parser.Error
+			var parseErr *Error
 			if !errors.As(err, &parseErr) {
-				t.Fatalf("got error %v, want parser.Error", err)
+				t.Fatalf("got error %v, want Error", err)
 			}
 
 			start := parseErr.Span.Start.Offset

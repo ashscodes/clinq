@@ -7,15 +7,23 @@ import (
 	"github.com/ashscodes/clinq/internal/token"
 )
 
-// scanner reads a query and tracks the current position as characters are
-// consumed.
+// scanner reads a query one character at a time and keeps track of the current
+// position.
+//
+// It can inspect the next character without moving forward or advance past it
+// once it has been processed.
 type scanner struct {
-	pos    token.Position
-	source string
+	pos    token.Position // Position of the next character to read.
+	source string         // Original query text.
 }
 
-// advance consumes the next rune and updates the current position. It treats
-// CR, LF and CRLF as a single line break.
+// advance reads the next rune and moves the scanner forward.
+//
+// The byte offset increases by the number of bytes used to encode the rune. The
+// column increases by one for each rune, regardless of its size in bytes.
+//
+// CR, LF and CRLF are each treated as a single line break. After a line break,
+// the column returns to one.
 func (s *scanner) advance() (rune, error) {
 	r, width, err := s.peek()
 	if err != nil {
@@ -28,6 +36,8 @@ func (s *scanner) advance() (rune, error) {
 
 	s.pos.Offset += width
 
+	// Windows line endings contain two characters (\r\n), but they represent a
+	// single line break.
 	if r == '\r' {
 		if s.pos.Offset < len(s.source) && s.source[s.pos.Offset] == '\n' {
 			s.pos.Offset++
@@ -47,22 +57,33 @@ func (s *scanner) advance() (rune, error) {
 	return r, nil
 }
 
-// hasDigitAfterDot reports whether the current dot is followed by a decimal
-// digit.
+// hasDigitAfterDot reports whether the current dot is followed by a digit.
+//
+// This allows the scanner to distinguish the decimal point in  1.5 from a dot
+// that should be returned as a separate token.
 func (s *scanner) hasDigitAfterDot() bool {
 	dotOffset := s.pos.Offset
 	return dotOffset+1 < len(s.source) && isDigit(rune(s.source[dotOffset+1]))
 }
 
-// peek returns the next rune and its width in bytes without advancing the
-// scanner. At the end of the query, it returns a width of zero and no error.
-// Invalid UTF-8 returns an error.
+// peek returns the next rune and the number of bytes it occupies without moving
+// the scanner forward.
+//
+// This allows the scanner to decide how to handle a character before reading
+// past it.
+//
+// At the end of the query, peek returns a width of zero and no error. Invalid
+// UTF-8 produces an [Error].
 func (s *scanner) peek() (rune, int, error) {
 	if s.pos.Offset >= len(s.source) {
 		return 0, 0, nil
 	}
 
 	r, width := utf8.DecodeRuneInString(s.source[s.pos.Offset:])
+
+	// RuneError can also appear as a valid character in the query. A width of
+	// one distinguishes an invalid byte from a correctly encoded replacement
+	// character.
 	if r == utf8.RuneError && width == 1 {
 		end := s.pos
 		end.Offset++
@@ -79,8 +100,12 @@ func (s *scanner) peek() (rune, int, error) {
 	return r, width, nil
 }
 
-// scanEscape consumes and validates an escape sequence beginning with a
-// backslash.
+// scanEscape reads and validates an escape sequence inside a quoted string.
+//
+// Supported sequences include escaped quotation marks, backslashes, newlines
+// and Unicode characters.
+//
+// The scanner must be positioned at the opening backslash.
 func (s *scanner) scanEscape() error {
 	start := s.pos
 
@@ -131,8 +156,13 @@ func (s *scanner) scanEscape() error {
 	}
 }
 
-// scanHexCodeUnit consumes the 'u' and four hexadecimal digits of a Unicode
-// escape and returns the resulting UTF-16 code unit.
+// scanHexCodeUnit reads the letter u and the four hexadecimal digits that
+// follow it in a Unicode escape.
+//
+// For example, \u0041 represents the letter A and has the numeric value 65.
+//
+// The returned value is a single UTF-16 code unit. Some characters require two
+// of these units.
 func (s *scanner) scanHexCodeUnit(start token.Position) (uint16, error) {
 	_, err := s.advance()
 	if err != nil {
@@ -157,6 +187,8 @@ func (s *scanner) scanHexCodeUnit(start token.Position) (uint16, error) {
 			}
 		}
 
+		// Each hexadecimal digit adds another base-16 position. For example,
+		// reading 41 produces (4 * 16) + 1, which is 65.
 		code = code*16 + digit
 		_, err = s.advance()
 		if err != nil {
@@ -166,16 +198,23 @@ func (s *scanner) scanHexCodeUnit(start token.Position) (uint16, error) {
 	return code, nil
 }
 
-// scanNumber consumes a number, including an optional fractional part and
-// exponent. A leading sign is handled as a separate token.
+// scanNumber reads a number, including an optional fractional part and
+// exponent.
 //
-// A dot is part of the number only when followed by a digit.
+// Supported forms include 42, 3.14, 1e6 and 1.5e-2.
+//
+// A leading minus sign is returned as a separate operator so that the parser
+// can distinguish negation from subtraction.
+//
+// A dot belongs to the number only when followed by a digit.
 func (s *scanner) scanNumber() error {
 	first, _, err := s.peek()
 	if err != nil {
 		return err
 	}
 
+	// Zero can appear on its own or before a decimal point or exponent. Leading
+	// zeros in numbers such as 012 are invalid.
 	if first == '0' {
 		_, err := s.advance()
 		if err != nil {
@@ -211,6 +250,8 @@ func (s *scanner) scanNumber() error {
 		return err
 	}
 
+	// Read the fractional part when the decimal point is followed by at least
+	// one digit.
 	if r == '.' && s.hasDigitAfterDot() {
 		_, err := s.advance()
 		if err != nil {
@@ -228,6 +269,8 @@ func (s *scanner) scanNumber() error {
 		return err
 	}
 
+	// An exponent may include a sign but must contain at least one digit. For
+	// example, 1e-3 is valid, while 1e- is incomplete.
 	if r == 'e' || r == 'E' {
 		exponentStart := s.pos
 		_, err := s.advance()
@@ -273,6 +316,8 @@ func (s *scanner) scanNumber() error {
 		return err
 	}
 
+	// Reject values such as 123abc rather than treating them as a number
+	// immediately followed by an identifier.
 	if width > 0 && isIdentifierStart(r) {
 		start := s.pos
 		_, err := s.advance()
@@ -291,8 +336,13 @@ func (s *scanner) scanNumber() error {
 	return nil
 }
 
-// scanOperator consumes a one or two-character operator and returns its token
-// kind.
+// scanOperator reads an operator and returns its [token.Kind].
+//
+// Some operators share the same first character. For example,  > and >= are
+// distinguished by inspecting the next character.
+//
+// Operators such as && and || require both characters. A single & or | produces
+// an error.
 func (s *scanner) scanOperator(start token.Position, first rune) (token.Kind, error) {
 	_, err := s.advance()
 	if err != nil {
@@ -386,8 +436,15 @@ func (s *scanner) scanOperator(start token.Position, first rune) (token.Kind, er
 	}
 }
 
-// scanString consumes a double-quoted string and validates its escape sequences
-// without decoding them.
+// scanString reads a double-quoted string, including its opening and closing
+// quotation marks.
+//
+// Escape sequences are checked here but kept in their original form. The
+// compiler converts them into their corresponding characters when preparing the
+// expression.
+//
+// Unescaped control characters and missing closing quotation marks produce an
+// error.
 func (s *scanner) scanString() error {
 	start := s.pos
 
@@ -417,6 +474,8 @@ func (s *scanner) scanString() error {
 			continue
 		}
 
+		// Control characters must be escaped inside strings. For example, a
+		// newline must be written as \n rather than entered directly.
 		if r < 0x20 {
 			controlStart := s.pos
 			_, err := s.advance()
@@ -444,8 +503,16 @@ func (s *scanner) scanString() error {
 	}
 }
 
-// scanUnicodeEscape validates a Unicode escape, consuming a second escape when
-// a UTF-16 surrogate pair is required.
+// scanUnicodeEscape checks that a Unicode escape represents a valid character.
+//
+// Many characters can be written using a single escape, such as \u0041 for A.
+//
+// Other characters require two escapes. For example, the smiling face 😀 can be
+// written as \uD83D\uDE00.
+//
+// These two values form a UTF-16 surrogate pair. The first is called the high
+// surrogate and the second is called the low surrogate. Neither is valid on its
+// own.
 func (s *scanner) scanUnicodeEscape(start token.Position) error {
 	code, err := s.scanHexCodeUnit(start)
 	if err != nil {
@@ -468,6 +535,8 @@ func (s *scanner) scanUnicodeEscape(start token.Position) error {
 		return nil
 	}
 
+	// Remember where the first escape ends so that an incomplete pair can be
+	// reported at the correct position.
 	highEnd := s.pos
 
 	r, width, err := s.peek()
@@ -522,8 +591,10 @@ func (s *scanner) scanUnicodeEscape(start token.Position) error {
 	return nil
 }
 
-// scanWhile consumes consecutive runes that satisfy match, stopping at the
-// first unmatched rune or the end of the query.
+// scanWhile reads consecutive characters while match returns true.
+//
+// The first character that does not match is left for the next operation to
+// process. Reading also stops at the end of the query.
 func (s *scanner) scanWhile(match func(rune) bool) error {
 	for {
 		r, width, err := s.peek()

@@ -41,6 +41,8 @@ func (s failingSource) Read(_ context.Context, _ func(core.Item) error) error {
 	return s.err
 }
 
+// repeatingSource keeps sending the same three people until stopped. A query
+// that waits for the input to end would never finish.
 type repeatingSource struct {
 	started chan struct{}
 	exited  chan struct{}
@@ -205,7 +207,8 @@ func TestSourceStreamLocalStop(t *testing.T) {
 		t.Fatalf("source did not start: %v", ctx.Err())
 	}
 
-	// Do not receive the record: stopping must release the sender.
+	// Leave the record unread. Stopping twice must release the sender safely
+	// and leave the caller's context active.
 	stream.stop()
 	stream.stop()
 

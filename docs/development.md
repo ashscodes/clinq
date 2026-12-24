@@ -9,6 +9,13 @@ go build ./...
 go test ./...
 ```
 
+The [consumer tests](../test/consumer/consumer_test.go) use clinq from a separate Go module. They check that an application can use the public API without importing internal packages. Run them separately because `go test ./...` stops at the module boundary.
+
+```sh
+(cd test/consumer && GOWORK=off go test ./...)
+(cd test/consumer && GOWORK=off go test -race ./...)
+```
+
 ## Focused tests
 
 The [CLI smoke test](../cmd/clinq/run_test.go) builds the executable and checks successful output, an invalid query and partial output after malformed input.
@@ -29,10 +36,10 @@ The [compiler test](../internal/compiler/pipeline_test.go) checks the three step
 go test ./internal/compiler -run '^TestCompilePipelineComplete$' -v
 ```
 
-Run the [precedence test](../internal/parser/expression/expression_test.go) to check the [expression tree](architecture.md#preparing-the-query), then the [compiler test](../internal/compiler/compiler_test.go) to see how the same expression behaves across records.
+Run the [precedence test](../internal/parser/expression_test.go) to check the [expression tree](architecture.md#preparing-the-query), then the [compiler test](../internal/compiler/compiler_test.go) to see how the same expression behaves across records.
 
 ```sh
-go test ./internal/parser/expression -run '^TestParsePrecedence$' -v
+go test ./internal/parser -run '^TestParsePrecedence$' -v
 go test ./internal/compiler -run '^TestCompileExpressionAcrossRecords$' -v
 ```
 
@@ -45,8 +52,8 @@ If you have Make installed, the [Makefile](../Makefile) provides shortcuts for c
 | `make` | Run tests, vet and build |
 | `make build-cli` | Build the CLI in `dist/` with the OS and architecture in the filename |
 | `make sample` | Generate the sample log. Override the default size with `make sample COUNT=1000000` |
-| `make test` | Run all tests |
-| `make race` | Run tests with race detection |
+| `make test` | Run tests in the root module |
+| `make race` | Run tests in the root module with race detection |
 | `make fuzz` | Run the executor's `FuzzRun` target for 30 seconds |
 | `make bench` | Run benchmarks with allocation statistics |
 | `make test-extended` | Run verbose tests, fuzzing and benchmarks |
@@ -60,7 +67,7 @@ make bench BENCHTIME=3s
 
 ## CI checks
 
-The [CI workflow](../.github/workflows/ci.yml) builds and tests the project on Linux, macOS and Windows for pushes and pull requests targeting `main`. Linux also checks formatting and runs `go vet`, race detection and coverage.
+The [CI workflow](../.github/workflows/ci.yml) builds and tests the project on Linux, macOS and Windows for pushes and pull requests targeting `main`. All three run the consumer tests. Linux also checks formatting and runs `go vet`, race detection and coverage.
 
 ```sh
 gofmt -l .
@@ -79,14 +86,20 @@ Regular tests run the seed cases. To explore additional inputs, run each fuzz ta
 
 ```sh
 go test ./internal/lexer -run='^$' -fuzz='^FuzzLexer$' -fuzztime=30s
-go test ./internal/parser/expression -run='^$' -fuzz='^FuzzExpression$' -fuzztime=30s
-go test ./internal/parser/pipeline -run='^$' -fuzz='^FuzzPipeline$' -fuzztime=30s
+go test ./internal/parser -run='^$' -fuzz='^FuzzExpression$' -fuzztime=30s
+go test ./internal/parser -run='^$' -fuzz='^FuzzPipeline$' -fuzztime=30s
 go test ./internal/compiler -run='^$' -fuzz='^FuzzCompile$' -fuzztime=30s
 go test ./internal/compiler -run='^$' -fuzz='^FuzzCompilePipeline$' -fuzztime=30s
 go test ./internal/eval -run='^$' -fuzz='^FuzzCheckedArithmetic$' -fuzztime=30s
 go test ./internal/eval -run='^$' -fuzz='^FuzzCompareMixedNumbers$' -fuzztime=30s
+go test ./internal/normalize -run='^$' -fuzz='^FuzzNormalizeItem$' -fuzztime=30s
 go test ./internal/executor -run='^$' -fuzz='^FuzzRun$' -fuzztime=30s
+go test ./internal/executor -run='^$' -fuzz='^FuzzCountRun$' -fuzztime=30s
+go test ./internal/executor -run='^$' -fuzz='^FuzzFirstLastRun$' -fuzztime=30s
+go test ./internal/executor -run='^$' -fuzz='^FuzzExtremaRun$' -fuzztime=30s
+go test ./internal/executor -run='^$' -fuzz='^FuzzOrderingRun$' -fuzztime=30s
 go test ./internal/adapter/json -run='^$' -fuzz='^FuzzJSONSource$' -fuzztime=30s
 go test ./internal/adapter/json -run='^$' -fuzz='^FuzzJSONReaderChunks$' -fuzztime=30s
 go test ./internal/adapter/json -run='^$' -fuzz='^FuzzJSONNumericRoundTrip$' -fuzztime=30s
+go test ./adapter/json -run='^$' -fuzz='^FuzzPublicJSONRoundTrip$' -fuzztime=30s
 ```

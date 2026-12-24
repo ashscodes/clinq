@@ -8,13 +8,16 @@ import (
 
 // outputFormat identifies the output format selected through the command-line
 // arguments.
+//
+// Queries returning a single value use the same JSON representation in both
+// formats.
 type outputFormat uint8
 
 const (
-	// outputJSON writes results as a JSON array.
+	// outputJSON writes a sequence of records as a JSON array.
 	outputJSON outputFormat = iota
 
-	// outputJSONL writes each result as a separate line of JSON.
+	// outputJSONL writes each record on a separate line.
 	outputJSONL
 )
 
@@ -25,11 +28,14 @@ type parsedArgs struct {
 	query        string
 }
 
-// parseArgs validates the command-line arguments and returns the requested
-// query and output format.
+// parseArgs checks the command-line arguments and returns the requested query
+// and output format.
 //
-// The --output option may appear before or after the query. JSON is used by
-// default. A double dash ends option parsing.
+// The --output option may appear before or after the query. JSON is the default
+// output format.
+//
+// A double dash (--) ends option processing. Any arguments that follow are
+// treated as ordinary values.
 //
 // Exactly one non-empty query is required unless help is requested. Help must
 // be supplied without any other arguments.
@@ -105,6 +111,8 @@ func parseArgs(args []string) (parsedArgs, error) {
 		return parsedArgs{}, errors.New("expected exactly one query")
 	}
 
+	// Reject empty queries while preserving the original whitespace so that
+	// error locations match the text supplied by the user.
 	if strings.TrimSpace(positionals[0]) == "" {
 		return parsedArgs{}, errors.New("query cannot be empty")
 	}

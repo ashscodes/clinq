@@ -9,6 +9,8 @@ import (
 )
 
 func TestLookupErrorPaths(t *testing.T) {
+	// Report both the full path and where the lookup stopped. For
+	// address.city.name, the problem may be the value of address.city.
 	tests := []struct {
 		name  string
 		item  core.Item
@@ -94,6 +96,8 @@ func TestLookupErrorPaths(t *testing.T) {
 }
 
 func TestLookupPaths(t *testing.T) {
+	// A city field can hold null. If city is missing, or address itself
+	// is null, the lookup cannot reach that field and must fail.
 	tests := []struct {
 		name    string
 		item    core.Item

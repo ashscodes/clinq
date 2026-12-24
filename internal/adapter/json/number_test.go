@@ -10,6 +10,9 @@ import (
 )
 
 func BenchmarkNestedJSONNormalization(b *testing.B) {
+	// Both runs build a fresh record each time. The in-place version replaces
+	// the original numbers, so reusing the record would skip those conversions
+	// on later passes.
 	b.Run("in-place", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
@@ -50,6 +53,8 @@ func nestedJSONRecordForBenchmark() map[string]any {
 	}
 }
 
+// normalizeJSONRecordCopying gives the benchmark a baseline that copies every
+// map and slice while using the same number conversions as the adapter.
 func normalizeJSONRecordCopying(value any) (core.Item, error) {
 	object, ok := value.(map[string]any)
 	if !ok || object == nil {

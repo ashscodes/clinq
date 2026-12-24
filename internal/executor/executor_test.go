@@ -15,9 +15,11 @@ import (
 	"github.com/ashscodes/clinq/internal/core"
 	"github.com/ashscodes/clinq/internal/eval"
 	"github.com/ashscodes/clinq/internal/lexer"
-	"github.com/ashscodes/clinq/internal/parser/pipeline"
+	"github.com/ashscodes/clinq/internal/parser"
 )
 
+// afterItemFailureSource returns an error after one record. Waiting for a
+// stop lets a test place the failure after the query has enough data.
 type afterItemFailureSource struct {
 	cause       error
 	waitForStop bool
@@ -423,6 +425,8 @@ func (o *writeFailOutput) WriteItem(_ context.Context, _ core.Item) error {
 }
 
 func BenchmarkExtremaVersusOrdering(b *testing.B) {
+	// Both queries pick the first record with the lowest score. minBy keeps
+	// the best match so far, while orderBy holds every record for sorting.
 	queries := []struct {
 		name  string
 		query string
@@ -731,6 +735,8 @@ func TestRunCancellationBlockedOutput(t *testing.T) {
 		result <- Run(ctx, plan, src, out)
 	}()
 
+	// Wait until the write has started. Cancelling earlier could let Run
+	// exit without ever testing a blocked write.
 	select {
 	case <-out.entered:
 	case <-testCtx.Done():
@@ -1190,6 +1196,9 @@ func TestRunEarlyStop(t *testing.T) {
 }
 
 func TestRunEndCompletionBoundary(t *testing.T) {
+	// Both cases cancel the context inside End. A nil return means the
+	// output completed successfully, even if Run sees cancellation
+	// afterwards.
 	tests := []struct {
 		name      string
 		commit    bool
@@ -1880,6 +1889,8 @@ func TestRunFirstLast(t *testing.T) {
 }
 
 func TestRunFirstLastEvaluationDemand(t *testing.T) {
+	// first() only needs the first projected record. last() needs the whole
+	// stream, so a missing name in a later record can prevent a result.
 	tests := []struct {
 		name       string
 		query      string
@@ -2033,6 +2044,8 @@ func TestRunFirstLastSourceDemand(t *testing.T) {
 }
 
 func TestRunJoinedOutputFailure(t *testing.T) {
+	// The output reports both a failure and cancellation. Callers must still
+	// be able to find both causes in the returned error.
 	tests := []struct {
 		name      string
 		writes    int
@@ -2114,6 +2127,8 @@ func TestRunNilSliceSource(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
+	// A nil slice is safe to range over. Its Read method supplies zero
+	// records, so the output should still begin and end normally.
 	var src sliceSource
 	out := &recordingOutput{}
 
@@ -2374,6 +2389,8 @@ func TestRunOrderingEvaluatesKeyOncePerRecord(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			// Sorting may compare a record many times. Count calls per ID to
+			// make sure the key is calculated only once for each record.
 			calls := make(map[int64]int)
 			key := func(item core.Item) (any, error) {
 				id := item["id"].(int64)
@@ -2536,6 +2553,9 @@ func TestRunOrderingInvalidKeys(t *testing.T) {
 }
 
 func TestRunOrderingSourceDemand(t *testing.T) {
+	// take(1) before the sort limits its input to one record. With the sort
+	// first, even the smallest ID could arrive last, so a late error
+	// matters.
 	tests := []struct {
 		name        string
 		query       string
@@ -3143,6 +3163,8 @@ func TestRunRejectsNilInputs(t *testing.T) {
 }
 
 func TestRunSourceContextErrors(t *testing.T) {
+	// The source can hit its own deadline while the caller is still waiting.
+	// The error should identify the source as the cause.
 	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
 		t.Run(cause.Error(), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -3579,6 +3601,8 @@ func benchmarkPlan(
 		}
 	}
 
+	// For queries that stop early, counting the entire input would include
+	// records the executor never processed.
 	if fullScan {
 		records := float64(b.N) * float64(len(items))
 		b.ReportMetric(records/b.Elapsed().Seconds(), "records/s")
@@ -3644,7 +3668,7 @@ func compilePlan(t testing.TB, query string) *core.Plan {
 		t.Fatal(err)
 	}
 
-	tree, err := pipeline.Parse(tokens)
+	tree, err := parser.ParsePipeline(tokens)
 	if err != nil {
 		t.Fatal(err)
 	}

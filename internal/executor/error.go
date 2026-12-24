@@ -8,8 +8,14 @@ import (
 	"github.com/ashscodes/clinq/internal/token"
 )
 
-// Error describes a failure during query execution and provides
-// additional information about where it occurred.
+// Error describes a failure encountered while running a query.
+//
+// Where available, it identifies the operation, stage, record and location in
+// the original query.
+//
+// Record numbers are counted within each stage. For example, after a filter
+// removes nine records, the tenth input record may be the first record received
+// by the next stage.
 type Error struct {
 	Cause      error       // The underlying error.
 	Phase      string      // Execution phase: input, evaluate or output.

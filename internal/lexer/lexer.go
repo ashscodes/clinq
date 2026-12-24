@@ -1,5 +1,13 @@
-// Package lexer breaks a clinq query into tokens and records their positions in
-// the original query.
+// Package lexer breaks a clinq query into individual tokens.
+//
+// For example, the expression age >= 18 produces three tokens: an identifier, a
+// comparison operator and a number.
+//
+// Each token retains its original text and position in the query so that errors
+// can be reported at the correct location.
+//
+// The lexer identifies the individual parts of a query. The parser determines
+// how those parts fit together.
 package lexer
 
 import (
@@ -8,11 +16,11 @@ import (
 	"github.com/ashscodes/clinq/internal/token"
 )
 
-// Error describes a problem encountered while reading a query and identifies
-// where it occurred.
+// Error describes a problem encountered while reading a query and
+// identifies the text that caused it.
 type Error struct {
-	Message string
-	Span    token.Span
+	Message string     // Description of the problem.
+	Span    token.Span // Location of the problem in the original query.
 }
 
 // Error returns the error message with its line and column number.
@@ -24,12 +32,19 @@ func (e *Error) Error() string {
 		e.Span.Start.Column)
 }
 
-// Lex breaks a query into tokens, ignoring whitespace between tokens. Each
-// token preserves its original text and location in the query.
+// Lex breaks a query into a sequence of [token.Token] values.
 //
-// The returned tokens always end with an EOF token. If the query contains
-// invalid input, Lex returns the first error and no tokens.
+// Whitespace between tokens is ignored. For example, age>=18 and age >= 18
+// produce the same sequence of token kinds and values.
+//
+// Each token retains its original text and location in the query.
+//
+// A successful result always ends with [token.EOF], even when the query is
+// empty. If invalid input is encountered, Lex returns the first [Error] and no
+// tokens.
 func Lex(source string) ([]token.Token, error) {
+	// Line and column numbers start at one for error messages.  The byte offset
+	// starts at zero so it can be used to index the original query.
 	s := scanner{
 		pos: token.Position{
 			Column: 1,
@@ -46,6 +61,8 @@ func Lex(source string) ([]token.Token, error) {
 			return nil, err
 		}
 
+		// An explicit end-of-input token allows the parser to recognise when it
+		// has reached the end of the query.
 		if s.pos.Offset == len(s.source) {
 			tokens = append(tokens, token.Token{
 				Kind: token.EOF,
@@ -57,6 +74,8 @@ func Lex(source string) ([]token.Token, error) {
 			return tokens, nil
 		}
 
+		// Remember where the token begins. Once it has been read, the start and
+		// end positions identify its original text.
 		start := s.pos
 		r, _, err := s.peek()
 		if err != nil {
@@ -67,6 +86,9 @@ func Lex(source string) ([]token.Token, error) {
 
 		switch {
 		case isIdentifierStart(r):
+			// Read the complete name before checking for a keyword. For
+			// example, trueValue is an identifier rather than the keyword true
+			// followed by Value.
 			err := s.scanWhile(isIdentifierContinue)
 			if err != nil {
 				return nil, err
@@ -136,6 +158,8 @@ func Lex(source string) ([]token.Token, error) {
 			}
 		}
 
+		// Use the original query text so that numbers, quoted strings and
+		// escape sequences retain their exact spelling.
 		end := s.pos
 		tokens = append(tokens, token.Token{
 			Kind:   kind,
@@ -163,15 +187,20 @@ func hexDigitValue(r rune) (uint16, bool) {
 	}
 }
 
-// identifierKind distinguishes true, false and null from ordinary identifiers.
+// identifierKind recognises the keywords true, false and null. All other names
+// are treated as identifiers, including field names, function names and query
+// stages.
 func identifierKind(name string) token.Kind {
 	switch name {
 	case "true":
 		return token.True
+
 	case "false":
 		return token.False
+
 	case "null":
 		return token.Null
+
 	default:
 		return token.Identifier
 	}
@@ -182,12 +211,16 @@ func isDigit(r rune) bool {
 	return r >= '0' && r <= '9'
 }
 
-// isIdentifierContinue reports whether a character can continue an identifier.
+// isIdentifierContinue reports whether a character can appear after the first
+// character of an identifier.
+//
+// Digits are allowed after the first character, so user2 is a valid identifier.
 func isIdentifierContinue(r rune) bool {
 	return isIdentifierStart(r) || isDigit(r)
 }
 
-// isIdentifierStart reports whether a character can start an identifier.
+// isIdentifierStart reports whether a character can begin an identifier.
+// Identifiers must start with an ASCII letter or an underscore.
 func isIdentifierStart(r rune) bool {
 	return r == '_' ||
 		r >= 'a' && r <= 'z' ||
@@ -195,6 +228,9 @@ func isIdentifierStart(r rune) bool {
 }
 
 // isOperator reports whether a character can begin an operator.
+//
+// Some characters are valid operators on their own, while others require a
+// second character, such as && and ||.
 func isOperator(r rune) bool {
 	switch r {
 	case '+', '-', '*', '/', '%', '=', '!', '<', '>', '&', '|':

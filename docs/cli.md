@@ -65,11 +65,11 @@ The first command prints `{"name":"Alice"}` and the second prints `{"name":"Dana
 
 With the default JSON output, you can see the difference between keeping a stream of records and asking for one value.
 
-| Query | With `users.json` | With empty input |
-| --- | --- | --- |
-| `select(name).take(1)` | `[{"name":"Alice"}]` | `[]` |
-| `select(name).first()` | `{"name":"Alice"}` | `null` |
-| `select(name).last()` | `{"name":"Dana"}` | `null` |
+| Query                  | With `users.json`    | With empty input |
+| ---------------------- | -------------------- | ---------------- |
+| `select(name).take(1)` | `[{"name":"Alice"}]` | `[]`             |
+| `select(name).first()` | `{"name":"Alice"}`   | `null`           |
+| `select(name).last()`  | `{"name":"Dana"}`    | `null`           |
 
 ## Minimum and maximum
 

@@ -15,6 +15,8 @@ import (
 	"github.com/ashscodes/clinq/internal/core"
 )
 
+// cancelOnCommaWriter cancels the query as soon as it writes the comma. This
+// lets the test check that the next record is never written.
 type cancelOnCommaWriter struct {
 	bytes.Buffer
 	cancel context.CancelFunc
@@ -333,6 +335,8 @@ func TestOutputMarshalFailureDoesNotWriteSeparator(t *testing.T) {
 	}
 
 	before := buffer.String()
+	// JSON cannot encode a channel. The writer should discover this before
+	// adding a comma after the first record.
 	err = out.WriteItem(ctx, core.Item{"invalid": make(chan int)})
 	if err == nil {
 		t.Fatal("expected marshal error")
@@ -345,6 +349,8 @@ func TestOutputMarshalFailureDoesNotWriteSeparator(t *testing.T) {
 }
 
 func TestOutputNestingDepthRoundTrips(t *testing.T) {
+	// The record itself counts as one level. JSON adds an outer array, and an
+	// empty array at the deepest point also counts as a level.
 	for _, format := range []OutputFormat{JSON, JSONL} {
 		wrapperDepth := 0
 		inputFormat := Lines
@@ -413,6 +419,8 @@ func TestOutputNestingDepthRoundTrips(t *testing.T) {
 }
 
 func TestOutputPreservesNestedFloatKinds(t *testing.T) {
+	// Build the expected record separately so a change to the input cannot
+	// also change what the test expects.
 	record := canonicalNumberOutputRecord()
 	want := canonicalNumberOutputRecord()
 
@@ -1147,6 +1155,8 @@ func assertOutputJSONValueEqual(t *testing.T, path string, got, want any) {
 			t.Fatalf("%s has type %T, want float64", path, got)
 		}
 
+		// Positive and negative zero compare equal. Comparing their bits also
+		// checks that the sign survived writing and reading the number.
 		if math.Float64bits(gotFloat) != math.Float64bits(want) {
 			t.Fatalf("%s is %v (%#x), want %v (%#x)",
 				path, gotFloat, math.Float64bits(gotFloat), want, math.Float64bits(want))

@@ -331,6 +331,8 @@ func TestLimitStreamPreservesDownstreamRecord(t *testing.T) {
 	var workers sync.WaitGroup
 	input := startSource(ctx, &workers, source)
 
+	// Once the limit passes on its one record, it can stop the endless
+	// source. The projection still needs to finish processing that record.
 	limited := startLimit(ctx, &workers, input, core.Step{
 		Kind:  core.Limit,
 		Limit: 1,
@@ -394,6 +396,8 @@ func TestLimitStreamZeroDoesNotReceive(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
+	// Queue a record before the worker starts. If take(0) reads and discards
+	// it, the empty output alone would hide the mistake.
 	events := make(chan event, 1)
 	events <- event{item: core.Item{"id": int64(1)}}
 	stopped := make(chan struct{})
@@ -657,6 +661,8 @@ func TestSkip(t *testing.T) {
 }
 
 func TestSkipPreservesFailureWhileSkipping(t *testing.T) {
+	// Skipping two records still requires reading both. The source fails
+	// after the first, before any record can reach the output.
 	cause := errors.New("source failed while skipping")
 	source := afterItemFailureSource{
 		cause:  cause,
@@ -705,6 +711,8 @@ func TestSkipStreamsBeforeSourceCloses(t *testing.T) {
 		done <- Run(ctx, plan, source, out)
 	}()
 
+	// Keep the source open until record two arrives. This proves skip can
+	// forward a record while more input is still pending.
 	select {
 	case item := <-out.written:
 		want := core.Item{"id": int64(2)}

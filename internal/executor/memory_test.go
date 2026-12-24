@@ -11,6 +11,9 @@ import (
 	"github.com/ashscodes/clinq/internal/core"
 )
 
+// gatedMemorySource pauses after sending the last record. Keeping the stream
+// open lets the test measure what the query still needs to hold before it
+// can return a result.
 type gatedMemorySource struct {
 	count   int
 	ready   chan struct{}
@@ -46,6 +49,8 @@ func (s *gatedMemorySource) Read(ctx context.Context, emit func(core.Item) error
 	}
 }
 
+// generatedMemorySource builds one record at a time so the test itself does
+// not keep the whole input in memory.
 type generatedMemorySource struct {
 	baselineHeap    uint64
 	count           int
@@ -92,6 +97,8 @@ func (s *generatedMemorySource) sample() {
 	var stats runtime.MemStats
 	runtime.ReadMemStats(&stats)
 
+	// The peak is the largest heap size we sampled. TotalAlloc also counts
+	// memory that has since been freed.
 	if stats.HeapAlloc > s.peakHeap {
 		s.peakHeap = stats.HeapAlloc
 	}
@@ -212,6 +219,8 @@ func TestOrderingLiveHeap(t *testing.T) {
 		t.Fatal("key evaluator missing")
 	}
 
+	// Sending the final record and calculating its key happen in different
+	// goroutines. Wait for both signals before measuring the heap.
 	allEvaluated := make(chan struct{})
 	evaluated := 0
 
@@ -277,6 +286,8 @@ func TestOrderingLiveHeap(t *testing.T) {
 		t.Fatalf("waiting for keys: %v", ctx.Err())
 	}
 
+	// Collect unused memory while the source is still open. minBy keeps the
+	// best match so far, while the sort must hold all the records.
 	runtime.GC()
 
 	var held runtime.MemStats

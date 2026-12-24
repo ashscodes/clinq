@@ -63,48 +63,6 @@ var routes = []struct{ service, method, path string }{
 	{"catalog", "GET", "/api/categories"},
 }
 
-// main validates the requested record count and generates the sample dataset in
-// sample/requests.json.
-func main() {
-	count := flag.Int("count", 100_000, "number of HTTP requests to generate")
-	flag.Parse()
-	if *count < 0 || flag.NArg() != 0 {
-		fmt.Fprintln(os.Stderr, "usage: go run ./sample [-count N] (N must be non-negative)")
-		os.Exit(2)
-	}
-
-	path := filepath.Join("sample", "requests.json")
-	err := writeSample(path, *count)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "generate sample:", err)
-		os.Exit(1)
-	}
-	fmt.Printf("Generated %d requests in %s\n", *count, path)
-}
-
-// writeSample generates the dataset in a temporary file and replaces the
-// destination only after the complete JSON array has been written and the file
-// has been closed successfully.
-func writeSample(path string, count int) error {
-	file, err := os.CreateTemp(filepath.Dir(path), ".requests-*.tmp")
-	if err != nil {
-		return err
-	}
-
-	defer os.Remove(file.Name())
-
-	err = generate(file, count)
-	closeErr := file.Close()
-	if err != nil {
-		return err
-	}
-
-	if closeErr != nil {
-		return closeErr
-	}
-	return os.Rename(file.Name(), path)
-}
-
 // generate writes the requested number of synthetic HTTP requests to w as a
 // JSON array in chronological order.
 //
@@ -147,6 +105,25 @@ func generate(w io.Writer, count int) error {
 	}
 	out.WriteString("\n]\n")
 	return out.Flush()
+}
+
+// main validates the requested record count and generates the sample dataset in
+// sample/requests.json.
+func main() {
+	count := flag.Int("count", 100_000, "number of HTTP requests to generate")
+	flag.Parse()
+	if *count < 0 || flag.NArg() != 0 {
+		fmt.Fprintln(os.Stderr, "usage: go run ./sample [-count N] (N must be non-negative)")
+		os.Exit(2)
+	}
+
+	path := filepath.Join("sample", "requests.json")
+	err := writeSample(path, *count)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "generate sample:", err)
+		os.Exit(1)
+	}
+	fmt.Printf("Generated %d requests in %s\n", *count, path)
 }
 
 // nextRequest generates a synthetic HTTP request with a randomly selected
@@ -216,4 +193,27 @@ func nextRequest(rng *rand.Rand, id int, now time.Time, incident bool) request {
 		}
 	}
 	return r
+}
+
+// writeSample generates the dataset in a temporary file and replaces the
+// destination only after the complete JSON array has been written and the file
+// has been closed successfully.
+func writeSample(path string, count int) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".requests-*.tmp")
+	if err != nil {
+		return err
+	}
+
+	defer os.Remove(file.Name())
+
+	err = generate(file, count)
+	closeErr := file.Close()
+	if err != nil {
+		return err
+	}
+
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(file.Name(), path)
 }

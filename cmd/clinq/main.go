@@ -1,12 +1,18 @@
-// Command clinq executes LINQ-inspired queries against JSON and JSON Lines data
-// read from standard input.
+// Command clinq executes LINQ-inspired queries against JSON arrays
+// and JSON Lines read from standard input.
 //
-// Results are written to standard output in the selected format. Help text and
-// error messages are written to standard error.
+// Results are written to standard output. Help text and error messages are
+// written to standard error.
 //
-// For example, the following command selects the names of adult users.
+// Queries can produce a sequence of records or a single value.
+//
+// For example, the following command selects the names of adults:
 //
 //	clinq 'where(age >= 18).select(name)' < users.json
+//
+// The following command counts them:
+//
+//	clinq 'where(age >= 18).count()' < users.json
 package main
 
 import (
@@ -28,9 +34,10 @@ Usage:
 
 Description:
   Read JSON or JSON Lines from standard input, execute QUERY, and write
-  the resulting records to standard output. Input format is detected
-  automatically. Output defaults to JSON and can be selected independently
-  with --output. Quote QUERY so the shell passes it as one argument.
+  the resulting records or single value to standard output. Input format is
+  detected automatically.
+  Output defaults to JSON and can be selected independently with --output.
+  Quote QUERY so the shell passes it as one argument.
 
 Options:
   --output FORMAT   Set the output format: json (default) or jsonl.
@@ -39,10 +46,14 @@ Options:
 Examples:
   cat users.jsonl | clinq 'where(active).select(name)'
   cat users.json | clinq --output jsonl 'where(age >= 18).select(name)'
+  cat users.json | clinq 'where(active).count()'
 `
 
-// main configures signal handling, runs the command and exits with the
-// resulting status code.
+// main sets up signal handling, runs the command and exits with the resulting
+// status code.
+//
+// An interrupt, such as Ctrl+C, cancels the command's context so that the
+// running query can stop and release its resources..
 func main() {
 	sig, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	exitCode := runWithStreamFactories(

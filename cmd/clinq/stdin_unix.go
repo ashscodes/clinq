@@ -4,8 +4,11 @@ package main
 
 import "io"
 
-// newInterruptibleStdin prepares standard input for interruptible reads.
-// The returned boolean indicates whether the caller owns the stream.
+// newInterruptibleStdin creates a private copy of standard input that the
+// command can close to interrupt a blocked read.
+//
+// On success, the returned boolean is true because the command owns the
+// duplicate.
 func newInterruptibleStdin() (io.ReadCloser, bool, error) {
 	const stdinFD = 0
 

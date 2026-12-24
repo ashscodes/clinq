@@ -49,6 +49,19 @@ jobs:
       - name: Native tests
         run: go test ./... -count=1 -timeout=2m
 
+      - name: Consumer tests
+        working-directory: test/consumer
+        env:
+          GOWORK: 'off'
+        run: go test ./... -count=1 -timeout=2m
+
       - name: Race and coverage
         if: runner.os == 'Linux'
         run: go test -race -cover ./... -count=1 -timeout=2m
+
+      - name: Consumer race tests
+        if: runner.os == 'Linux'
+        working-directory: test/consumer
+        env:
+          GOWORK: 'off'
+        run: go test -race ./... -count=1 -timeout=2m

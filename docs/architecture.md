@@ -11,7 +11,7 @@ Source ────────────────────────�
 
 ## Preparing the query
 
-The lexer splits the query into tokens, such as field names, numbers and operators. The pipeline parser reads the stages and asks the expression parser to handle their arguments. Together they build an abstract syntax tree (AST) that describes how the parts of a query fit together.
+The lexer splits the query into tokens, such as field names, numbers and operators. The [parser](../internal/parser) turns those tokens into an abstract syntax tree (AST). [`ParsePipeline`](../internal/parser/pipeline.go) reads the stages in order and calls [`ParseExpression`](../internal/parser/expression.go) for each argument. Both use the same [cursor](../internal/parser/cursor.go) to track the next token.
 
 For example, the Pratt parser groups `age + 5 > 30 && active` according to operator precedence.
 
@@ -70,11 +70,18 @@ In Go, `query.ResultKind()` tells you what your output will receive before you r
 
 Both paths finish with `End` on success. If a terminal encounters an error while reading records, the executor skips both `WriteValue` and `End`.
 
+## Go API and adapters
+
+The [Go API](adapters.md) connects a compiled query to a source and an output. You can use either half of the JSON adapter independently. A custom source can call `clinq.NormalizeItem` before passing a record to the executor. The JSON source already supplies values in the expected form.
+
+When a query fails, [`clinq.Diagnostic`](../diagnostic.go) keeps the underlying error and adds the available details about the query, stage or input record.
+
 ## Project structure
 
 | Package | Responsibility |
 | --- | --- |
 | [clinq](../clinq.go) | Public query API and record, source and output types |
+| [adapter/json](../adapter/json) | Public constructors for JSON and JSONL sources and outputs |
 | [cmd/clinq](../cmd/clinq) | Command-line arguments, standard streams and signal handling |
 | [internal/adapter/json](../internal/adapter/json) | Streaming JSON and JSONL input, number normalisation and output framing |
 | [internal/ast](../internal/ast) | Expression, stage and pipeline nodes |
@@ -82,9 +89,9 @@ Both paths finish with `End` on success. If a terminal encounters an error while
 | [internal/core](../internal/core) | Records, evaluators, compiled plans and I/O interfaces |
 | [internal/eval](../internal/eval) | Field lookup, operators and built-in functions |
 | [internal/executor](../internal/executor) | Streaming stages, sorting, terminal operations, cancellation, worker cleanup and runtime diagnostics |
+| [internal/jsonnumber](../internal/jsonnumber) | Shared rules for converting JSON numbers to Go numbers |
 | [internal/lexer](../internal/lexer) | Splitting query text into tokens and tracking their locations |
-| [internal/parser](../internal/parser) | Shared token cursor and syntax errors |
-| [internal/parser/expression](../internal/parser/expression) | Pratt parsing and expression depth checks |
-| [internal/parser/pipeline](../internal/parser/pipeline) | Stage chains and argument lists |
+| [internal/normalize](../internal/normalize) | Checks custom records and converts their values without changing the input |
+| [internal/parser](../internal/parser) | Pipeline stages, expression precedence, depth checks and syntax errors |
 | [internal/token](../internal/token) | Token kinds, source positions and spans |
 | [sample](../sample) | Generates the HTTP request log used in the walkthrough |

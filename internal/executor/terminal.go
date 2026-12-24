@@ -10,7 +10,11 @@ import (
 	"github.com/ashscodes/clinq/internal/eval"
 )
 
-// consumeCount counts all records in the stream, preserving upstream errors.
+// consumeCount implements count() by counting every record received from the
+// stream.
+//
+// An empty stream returns zero. If an earlier stage fails, the error is
+// returned instead of a partial count.
 func consumeCount(
 	ctx context.Context,
 	input stream,
@@ -39,11 +43,19 @@ func consumeCount(
 	}
 }
 
-// consumeExtrema finds the smallest or largest key in the stream.
+// consumeExtrema implements min, max, minBy and maxBy.
 //
-// min and max return the key itself, while minBy and maxBy return the record
-// containing the winning key. If multiple keys are equal, the first occurrence
-// wins.
+// The expression is evaluated once for each record. The best value found so far
+// is kept and compared with each new value.
+//
+// For example, min(age) returns the smallest age, while minBy(age) returns the
+// record containing that age.
+//
+// When multiple records have the same best value, the first matching record is
+// retained.
+//
+// Only the current best value and, when needed, its record are retained. The
+// entire input does not need to be stored or sorted.
 //
 // An empty stream returns nil.
 func consumeExtrema(
@@ -108,6 +120,9 @@ func consumeExtrema(
 			return nil, evaluationError(err, name, stageIndex, record, terminal.Span)
 		}
 
+		// The first key has no previous value to compare against. Validate it
+		// explicitly so that an unsupported key is rejected even when the
+		// stream contains only one record.
 		if !found {
 			err = eval.ValidateOrdered(key)
 			if err != nil {
@@ -127,6 +142,8 @@ func consumeExtrema(
 			return nil, evaluationError(err, name, stageIndex, record, terminal.Span)
 		}
 
+		// Replace the current best only when the new value is strictly smaller
+		// or larger. Equal values keep the first matching record.
 		if (minimum && order < 0) || (!minimum && order > 0) {
 			bestKey = key
 			if returnRecord {
@@ -136,10 +153,10 @@ func consumeExtrema(
 	}
 }
 
-// consumeFirst returns the first record received from the stream without
-// waiting for the remaining input.
+// consumeFirst implements first() by returning the first record received from
+// the stream.
 //
-// An empty stream returns nil.
+// It does not wait for the remaining input. An empty stream returns nil.
 func consumeFirst(ctx context.Context, input stream) (any, error) {
 	result, open, err := receive(ctx, input.events)
 	if err != nil {
@@ -156,8 +173,11 @@ func consumeFirst(ctx context.Context, input stream) (any, error) {
 	return result.item, nil
 }
 
-// consumeLast reads the entire stream, retaining only the most recent record.
-// An upstream error prevents a result from being returned.
+// consumeLast implements last() by retaining the most recent record until the
+// stream ends.
+//
+// Only one record needs to be retained, but every record must be read. A
+// failure before the stream ends prevents a result from being returned.
 //
 // An empty stream returns nil.
 func consumeLast(ctx context.Context, input stream) (any, error) {

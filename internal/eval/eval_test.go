@@ -76,6 +76,9 @@ func TestStringContains(t *testing.T) {
 }
 
 func TestStringLength(t *testing.T) {
+	// A single é counts as one code point. An e followed by a separate
+	// accent can look identical but counts as two. The emoji counts as
+	// one even though it takes four bytes in UTF-8.
 	tests := []struct {
 		name    string
 		value   any

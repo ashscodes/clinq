@@ -38,6 +38,8 @@ func BenchmarkCompareNumbers(b *testing.B) {
 			1,
 		},
 		{
+			// Converting the integer to float64 first would round it
+			// down and make these two different values compare equal.
 			"MixedBoundary",
 			int64(9007199254740993),
 			9007199254740992.0,
@@ -158,6 +160,9 @@ func FuzzCheckedArithmetic(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, x, y int64) {
+		// big.Int can hold the full result even when it exceeds the
+		// int64 range. This lets us check both the answer and when
+		// clinq should report overflow.
 		a, b := big.NewInt(x), big.NewInt(y)
 		check := func(op string, run func(any, any) (any, error), want *big.Int) {
 			t.Helper()
@@ -232,12 +237,16 @@ func FuzzCompareMixedNumbers(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, integer int64, floating float64) {
+		// Compare the numbers as exact fractions so the expected result
+		// never depends on rounding the integer to a float64.
 		integerRat := new(big.Rat).SetInt64(integer)
 		floatRat := new(big.Rat).SetFloat64(floating)
 
 		intFirst, intErr := CompareNumbers(integer, floating)
 		floatFirst, floatErr := CompareNumbers(floating, integer)
 
+		// SetFloat64 returns nil for NaN and either infinity. Both
+		// argument orders must reject these values.
 		if floatRat == nil {
 			if intErr == nil || floatErr == nil {
 				t.Fatalf("non-finite float: got errors %v and %v", intErr, floatErr)
@@ -609,6 +618,8 @@ func TestCompareNumbers(t *testing.T) {
 }
 
 func TestCompareNumbersMixedOrders(t *testing.T) {
+	// Swapping the arguments reverses less than and greater than.
+	// Equal values still compare as zero in either order.
 	tests := []struct {
 		name    string
 		integer int64
@@ -828,6 +839,9 @@ func TestDivide(t *testing.T) {
 }
 
 func TestExactFloatIntegerBoundaries(t *testing.T) {
+	// Just above 2^53, consecutive float64 values are two units apart.
+	// Adding one loses precision, while adding two is still exact.
+	// The same spacing applies on the negative side.
 	tests := []struct {
 		name    string
 		value   int64
@@ -871,6 +885,8 @@ func TestExactFloatIntegerBoundaries(t *testing.T) {
 			false,
 		},
 		{
+			// MinInt64 is exactly -2^63. MaxInt64 is one less than
+			// 2^63 and rounds up to 2^63 when converted to float64.
 			"minimum",
 			math.MinInt64,
 			float64(math.MinInt64),
@@ -1014,6 +1030,9 @@ func TestMultiply(t *testing.T) {
 }
 
 func TestMultiplySignedBoundaries(t *testing.T) {
+	// 3037000499 is the largest integer whose square fits in int64.
+	// Try it and its neighbour with different signs to check both
+	// ends of the range.
 	tests := []struct {
 		name    string
 		left    int64

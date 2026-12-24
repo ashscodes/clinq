@@ -32,6 +32,8 @@ func TestCLIInterruptsBlockedOutputWrite(t *testing.T) {
 	}
 }
 
+// hasFD checks the bit for one descriptor. The integers holding those bits
+// can differ in size and signedness across platforms.
 func hasFD(set *syscall.FdSet, fd int) bool {
 	bits := reflect.ValueOf(set).Elem().FieldByName("Bits")
 	wordBits := bits.Type().Elem().Bits()
@@ -61,6 +63,8 @@ func runCLIInterruptsBlockedOutputWrite(
 
 	defer inputFile.Close()
 
+	// Give the child enough input to fill the output pipe without waiting
+	// for the parent to supply another record.
 	input := strings.Repeat("{\"id\":1}\n", 200_000)
 	_, err = io.WriteString(inputFile, input)
 	if err != nil {
@@ -192,6 +196,8 @@ func runCLIInterruptsBlockedOutputWrite(
 			command.ProcessState)
 	}
 
+	// The child inherited this end of the pipe, so any change it leaves
+	// behind is visible to the parent too.
 	after := fdIsNonblocking(t, stdoutFD)
 	if after != before {
 		t.Fatalf(
@@ -225,6 +231,8 @@ func setFD(t *testing.T, set *syscall.FdSet, fd int) {
 	}
 }
 
+// waitForFullPipe leaves stdout unread so the pipe can fill up. Once data
+// arrives, we wait for a full 40 ms interval with no room to write.
 func waitForFullPipe(t *testing.T, reader, writer *os.File) error {
 	readFD := int(reader.Fd())
 	writeFD := int(writer.Fd())
@@ -249,6 +257,8 @@ func waitForFullPipe(t *testing.T, reader, writer *os.File) error {
 			continue
 		}
 
+		// Select changes the set to show which descriptors are ready, so
+		// each attempt needs a fresh set.
 		writeSet := syscall.FdSet{}
 		setFD(t, &writeSet, writeFD)
 		err := selectFDs(writeFD+1, nil, &writeSet, &timeout)

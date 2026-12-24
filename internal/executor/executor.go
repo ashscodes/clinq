@@ -1,32 +1,59 @@
 // Package executor runs compiled queries against a source of records and writes
 // the results to an output.
 //
-// It connects pipeline stages, manages their workers and coordinates
-// cancellation, early completion and error handling.
+// Each stage receives records from the previous stage, performs its operation
+// and passes the results to the next stage.
+//
+// For example, the query:
+//
+//	where(active).select(name).take(5)
+//
+// creates the following pipeline:
+//
+//	Source
+//	  ↓
+//	Filter     Keep active records
+//	  ↓
+//	Project    Select the name field
+//	  ↓
+//	Limit      Forward up to five records
+//	  ↓
+//	Output
+//
+// The source and each intermediate stage run in separate goroutines. Channels
+// carry records and errors between them.
+//
+// Most stages process one record at a time. Sorting requires all incoming
+// records to be collected before results can be returned.
+//
+// The executor coordinates cancellation, early completion and error handling
+// across the pipeline.
 package executor
 
 import (
 	"context"
 	"errors"
 	"fmt"
-	"reflect"
 	"sync"
 
 	"github.com/ashscodes/clinq/internal/core"
 )
 
-// Run executes a compiled plan, reading records from src and writing results to
-// out.
+// Run executes a compiled [core.Plan], reading records from src and writing
+// results to out.
 //
-// Each execution creates its own workers and can safely share a plan with other
-// executions. All workers must exit before Run returns.
+// Each run creates its own workers, allowing the same plan to be used by
+// multiple queries at the same time.
 //
-// A stage may finish early when it has received enough records. In that case,
-// upstream workers are stopped and the remaining input may go unread.
+// A query may finish before reading every record. For example, take(5) stops
+// earlier stages once five records have been received.
 //
-// Run calls End only after the pipeline completes successfully and all workers
-// have exited. A successful End completes the execution, even if the context is
-// cancelled during finalisation.
+// Run waits for all workers to stop before returning. If the query produces a
+// single value, that value is written after the workers have stopped.
+//
+// End is called only after successful processing and output writes. Returning
+// nil from End completes the run, even if the context is cancelled during
+// finalisation.
 func Run(ctx context.Context, plan *core.Plan, src core.Source, out core.Output) error {
 	if ctx == nil {
 		return errors.New("context is nil")
@@ -37,7 +64,7 @@ func Run(ctx context.Context, plan *core.Plan, src core.Source, out core.Output)
 		return err
 	}
 
-	if nilEndpoint(src) || nilEndpoint(out) {
+	if core.IsNilEndpoint(src) || core.IsNilEndpoint(out) {
 		return errors.New("source or output is nil")
 	}
 
@@ -53,6 +80,8 @@ func Run(ctx context.Context, plan *core.Plan, src core.Source, out core.Output)
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	// Prepare the output before starting any workers. If the output cannot be
+	// used, there is no need to start reading input.
 	err = out.Begin(runCtx, plan.ResultKind())
 	if err != nil {
 		return outputError(ctx, err)
@@ -66,8 +95,9 @@ func Run(ctx context.Context, plan *core.Plan, src core.Source, out core.Output)
 	var workers sync.WaitGroup
 	current := startSource(runCtx, &workers, src)
 
-	// Each stage reads from the preceding stage and provides the input for the
-	// next one.
+	// Start with the source as the current stream. Each new stage reads from
+	// that stream and replaces it with its own output, building the pipeline in
+	// query order.
 	for i, step := range steps {
 		switch step.Kind {
 		case core.Filter:
@@ -90,6 +120,8 @@ func Run(ctx context.Context, plan *core.Plan, src core.Source, out core.Output)
 	var runErr error
 	var value any
 
+	// Terminal operations consume the final stream and produce one value.
+	// Otherwise, records are written individually as they arrive.
 	if hasTerminal {
 		switch terminal.Kind {
 		case core.Count:
@@ -143,6 +175,9 @@ func Run(ctx context.Context, plan *core.Plan, src core.Source, out core.Output)
 		cancel()
 	}
 
+	// Wait for every worker to finish before writing a final value or
+	// completing the output. This also ensures that no worker is still using
+	// the source when Run returns.
 	workers.Wait()
 
 	if runErr != nil {
@@ -173,22 +208,13 @@ func Run(ctx context.Context, plan *core.Plan, src core.Source, out core.Output)
 	return nil
 }
 
-// nilEndpoint reports whether a source or output is nil, including when an
-// interface contains a nil pointer.
-func nilEndpoint(value any) bool {
-	if value == nil {
-		return true
-	}
-
-	ref := reflect.ValueOf(value)
-	return ref.Kind() == reflect.Pointer && ref.IsNil()
-}
-
-// outputError adds execution context to an output failure. If the output
-// returns the caller's context error directly, that error is returned
-// unchanged.
+// outputError adds context to a failure reported by the output.
 //
-// Wrapped errors retain their additional information.
+// If the output returns the caller's cancellation error directly, that error is
+// returned unchanged.
+//
+// A wrapped error may contain additional information about a failed write, so
+// the complete error is preserved.
 func outputError(ctx context.Context, cause error) error {
 	callerErr := ctx.Err()
 	if callerErr != nil && cause == callerErr {
@@ -201,11 +227,14 @@ func outputError(ctx context.Context, cause error) error {
 	}
 }
 
-// validatePlan checks that a plan contains supported steps and that each step
-// has the information required for execution.
+// validatePlan checks that the plan contains supported operations and that each
+// operation has the information it needs to run.
 //
-// It returns a copy of the validated steps so that invalid plans can be
-// rejected before reading input or writing output.
+// For example, a filter requires a condition and a sorting stage requires an
+// expression that produces a sort key.
+//
+// Invalid plans are rejected before reading input or writing output. A copy of
+// the validated steps is returned.
 func validatePlan(plan *core.Plan) ([]core.Step, error) {
 	if plan == nil {
 		return nil, errors.New("plan is nil")

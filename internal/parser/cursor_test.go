@@ -58,6 +58,8 @@ func TestCursor(t *testing.T) {
 		t.Fatalf("got %+v, want %+v", got, tokens[2])
 	}
 
+	// Once the cursor reaches EOF, repeated reads must stay there so the
+	// parser can safely check for more tokens.
 	first = c.Advance()
 	second = c.Advance()
 
@@ -84,6 +86,8 @@ func TestCursorCopiesTokens(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Replace a token in the original slice. If the cursor still shares that
+	// slice, it will see a number instead of the original name.
 	want := tokens[0]
 	tokens[0] = token.Token{
 		Kind:   token.Number,

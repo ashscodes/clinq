@@ -9,13 +9,20 @@ import (
 	"github.com/ashscodes/clinq/internal/core"
 )
 
-// Lookup returns the value at a field path within a record. Field names are
-// case-sensitive, and each intermediate field must contain an object.
+// Lookup follows a field path through a [core.Item] and returns the value it
+// finds.
 //
-// A field containing null returns nil without an error. A missing field or an
-// invalid value returns an error.
+// For example, the path address.city first reads the address object and then
+// looks for its city field.
 //
-// Only the requested path is examined. Unrelated fields are left unchecked.
+// Field names are case-sensitive. Every field before the final part of the path
+// must contain an object.
+//
+// A final field containing null returns nil without an error.
+//
+// A missing field or an unsupported value returns an error.
+//
+// Only the requested path is checked. Unrelated fields are left untouched.
 func Lookup(item core.Item, parts []string) (any, error) {
 	if item == nil {
 		return nil, fmt.Errorf("record must not be nil")
@@ -39,6 +46,8 @@ func Lookup(item core.Item, parts []string) (any, error) {
 				lookupValueKind(value))
 		}
 
+		// A missing field and a field containing null both produce a nil value.
+		// The second return value tells us whether the field exists.
 		value, ok = object[part]
 		if !ok {
 			if len(parts) == 1 {
@@ -79,11 +88,13 @@ func lookupValueKind(value any) string {
 	}
 }
 
-// validateValue checks that a value is supported by clinq. Strings must contain
-// valid UTF-8, floating-point numbers must be finite, and objects and arrays
-// must be non-nil.
+// validateValue checks that a value can be used by clinq.
 //
-// The contents of objects and arrays are not checked recursively.
+// Strings must contain valid UTF-8, floating-point numbers must be finite, and
+// maps and slices must not be nil.
+//
+// Only the supplied value is checked. Looking up an object or array does not
+// cause every value inside it to be checked.
 func validateValue(value any) error {
 	switch v := value.(type) {
 	case nil, bool, int64:

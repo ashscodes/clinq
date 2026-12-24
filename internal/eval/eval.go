@@ -1,8 +1,11 @@
 // Package eval provides the operations used to evaluate expressions against
 // individual records.
 //
-// It handles field lookups, built-in functions, arithmetic, comparisons and
-// value validation.
+// For example, evaluating age >= 18 involves reading the age field from a
+// record and comparing its value with the number 18.
+//
+// The package handles field lookups, arithmetic, comparisons, built-in
+// functions and checks that values are supported by clinq.
 package eval
 
 import (
@@ -13,18 +16,22 @@ import (
 	"github.com/ashscodes/clinq/internal/token"
 )
 
-// Builtin represents a built-in function that accepts either one or two
-// arguments. Exactly one of Unary or Binary must be set.
+// Builtin represents a function available within a clinq expression.
+//
+// A unary function accepts one argument, such as lower(name).
+// A binary function accepts two arguments, such as contains(name, "John").
+//
+// Exactly one of Unary or Binary must be set.
 type Builtin struct {
-	Binary func(any, any) (any, error)
-	Unary  func(any) (any, error)
+	Binary func(any, any) (any, error) // Function accepting two arguments.
+	Unary  func(any) (any, error)      // Function accepting one argument.
 }
 
 // Error describes a failure while evaluating an expression and identifies where
 // it occurred in the original query.
 type Error struct {
-	Cause error
-	Span  token.Span
+	Cause error      // Underlying reason the expression could not be evaluated.
+	Span  token.Span // Location of the expression in the original query.
 }
 
 // Error returns the underlying error message with its line and column number.
@@ -41,8 +48,10 @@ func (e *Error) Unwrap() error {
 	return e.Cause
 }
 
-// ResolveBuiltin looks up a built-in function by its case-sensitive name and
-// returns an error if the function is unknown.
+// ResolveBuiltin returns the [Builtin] associated with a function name, such as
+// len, lower or contains.
+//
+// Function names are case-sensitive. An unknown name returns an error.
 func ResolveBuiltin(name string) (Builtin, error) {
 	switch name {
 	case "contains":
@@ -76,6 +85,9 @@ func StringContains(value, part any) (any, error) {
 
 // StringLength returns the number of Unicode code points in a valid UTF-8
 // string as an int64.
+//
+// For example, "café" contains four code points but occupies five bytes in
+// UTF-8, so StringLength returns 4.
 func StringLength(value any) (any, error) {
 	text, err := stringArgument("len", value)
 	if err != nil {
