@@ -11,6 +11,8 @@ A LINQ-inspired streaming query engine for JSON and JSON Lines, written in Go.
 
 Filter records with `where`, choose fields with `select` and combine `skip` and `take` to return a slice of the results. You can pipe data into the CLI or use the Go package with your own data sources.
 
+[![Investigating 100,000 HTTP requests with clinq](docs/assets/clinq-demo.gif)](sample/README.md)
+
 ## Installation
 
 ### Download the CLI
